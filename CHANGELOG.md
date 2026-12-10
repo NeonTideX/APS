@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Resetting the shadow DOM cache now disconnects its observers. Stopping APS also releases them so teardown can finish clearing state timers.
+
 ## V1 (1.0.0) - 2026-10-26
 
 AntiPause Suite V1 is distributed as the standalone APS.user.js userscript under GPL-3.0-or-later.

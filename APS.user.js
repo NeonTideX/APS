@@ -568,19 +568,21 @@ class LRUCache {
         this._map.set(key, { value, expireAt });
         if (expireAt < this._earliestExpiry) this._earliestExpiry = expireAt;
     }
-    get(key) {
+    _liveEntry(key) {
         const entry = this._map.get(key);
+        if (entry && entry.expireAt !== Infinity && Clock.wall() > entry.expireAt) {
+            this._map.delete(key);
+            return undefined;
+        }
+        return entry;
+    }
+    get(key) {
+        const entry = this._liveEntry(key);
         if (!entry) return undefined;
-        if (entry.expireAt !== Infinity && Clock.wall() > entry.expireAt) { this._map.delete(key); return undefined; }
         this._map.delete(key); this._map.set(key, entry);
         return entry.value;
     }
-    has(key) {
-        const entry = this._map.get(key);
-        if (!entry) return false;
-        if (entry.expireAt !== Infinity && Clock.wall() > entry.expireAt) { this._map.delete(key); return false; }
-        return true;
-    }
+    has(key) { return this._liveEntry(key) !== undefined; }
     invalidate(key) { this._map.delete(key); }
     clear() { this._map.clear(); this._earliestExpiry = Infinity; }
     get size() { return this._map.size; }
@@ -611,44 +613,61 @@ class RingHistory {
         this._idx = (this._idx + 1) % this._cap;
         if (this._count < this._cap) this._count++;
     }
-    /* [NEW-F4] Batch push */
     pushAll(items) { for (let i = 0; i < items.length; i++) this.push(items[i]); }
-    toArray() {
-        if (this._count < this._cap) return this._buf.slice(0, this._count);
-        return this._buf.slice(this._idx).concat(this._buf.slice(0, this._idx));
+    _at(index) {
+        const start = this._count === this._cap ? this._idx : 0;
+        return this._buf[(start + index) % this._cap];
     }
+    toArray() { return this.writeTo([]); }
     writeTo(target) {
         target.length = this._count;
-        for (let i = 0; i < this._count; i++) target[i] = this._buf[(this._start + i) % this._cap];
+        for (let i = 0; i < this._count; i++) target[i] = this._at(i);
         return target;
     }
-    last() { return this._count === 0 ? undefined : this._buf[(this._idx - 1 + this._cap) % this._cap]; }
-    first() {
-        if (this._count === 0) return undefined;
-        return this._count < this._cap ? this._buf[0] : this._buf[this._idx];
-    }
-    get _start() { return (this._idx - this._count + this._cap) % this._cap; }
+    last() { return this._at(this._count - 1); }
+    first() { return this._at(0); }
     get length() { return this._count; }
     get capacity() { return this._cap; }
     clear() { this._buf.fill(undefined); this._idx = 0; this._count = 0; }
-    *[Symbol.iterator]() { for (let i = 0; i < this._count; i++) yield this._buf[(this._start + i) % this._cap]; }
-    forEach(fn) { for (let i = 0; i < this._count; i++) fn(this._buf[(this._start + i) % this._cap], i); }
-    filter(fn) { const o=[]; for(let i=0;i<this._count;i++){const v=this._buf[(this._start+i)%this._cap]; if(fn(v,i))o.push(v);} return o; }
-    some(fn) { for(let i=0;i<this._count;i++) if(fn(this._buf[(this._start+i)%this._cap],i)) return true; return false; }
-    every(fn) { for(let i=0;i<this._count;i++) if(!fn(this._buf[(this._start+i)%this._cap],i)) return false; return true; }
+    *[Symbol.iterator]() {
+        for (let i = 0; i < this._count; i++) yield this._at(i);
+    }
+    forEach(fn) {
+        for (let i = 0; i < this._count; i++) fn(this._at(i), i);
+    }
+    filter(fn) {
+        const result = [];
+        this.forEach((value, i) => { if (fn(value, i)) result.push(value); });
+        return result;
+    }
+    some(fn) {
+        for (let i = 0; i < this._count; i++) if (fn(this._at(i), i)) return true;
+        return false;
+    }
+    every(fn) {
+        for (let i = 0; i < this._count; i++) if (!fn(this._at(i), i)) return false;
+        return true;
+    }
     reduce(fn, ...args) {
-        let acc, si;
-        if (args.length >= 1) { acc = args[0]; si = 0; }
-        else { if (this._count === 0) throw new TypeError('Reduce of empty RingHistory'); acc = this._buf[this._start]; si = 1; }
-        for (let i = si; i < this._count; i++) acc = fn(acc, this._buf[(this._start + i) % this._cap], i);
+        const hasInitial = args.length > 0;
+        if (!hasInitial && !this._count) throw new TypeError('Reduce of empty RingHistory');
+        let acc = hasInitial ? args[0] : this.first();
+        for (let i = hasInitial ? 0 : 1; i < this._count; i++) acc = fn(acc, this._at(i), i);
         return acc;
     }
-    find(fn) { for(let i=0;i<this._count;i++){const v=this._buf[(this._start+i)%this._cap]; if(fn(v,i)) return v;} return undefined; }
-    aggregate(fn, initial) { let acc=initial; for(let i=0;i<this._count;i++) acc=fn(acc,this._buf[(this._start+i)%this._cap],i); return acc; }
-    slice(start=0, end) {
-        const s=Math.max(0,start), e=Math.min(this._count, end??this._count), r=[];
-        for(let i=s;i<e;i++) r.push(this._buf[(this._start+i)%this._cap]);
-        return r;
+    find(fn) {
+        for (let i = 0; i < this._count; i++) {
+            const value = this._at(i);
+            if (fn(value, i)) return value;
+        }
+        return undefined;
+    }
+    aggregate(fn, initial) { return this.reduce(fn, initial); }
+    slice(start = 0, end) {
+        const result = [];
+        const limit = Math.min(this._count, end ?? this._count);
+        for (let i = Math.max(0, start); i < limit; i++) result.push(this._at(i));
+        return result;
     }
 }
 
@@ -747,7 +766,6 @@ const DEFAULTS = deepFreeze({
 
 const ConfigStore = {
     _schemaVersion: 1,
-    _base: deepClone(DEFAULTS),
     _overrides: {},
     _frozen: null, _version: 0,
     _dirtyPaths: new Set(),
@@ -755,7 +773,7 @@ const ConfigStore = {
 
     get() {
         if (this._frozen) return this._frozen;
-        const merged = this._mergeStructural(this._base, this._overrides);
+        const merged = this._mergeStructural(DEFAULTS, this._overrides);
         this._frozen = deepFreeze(merged);
         return this._frozen;
     },
@@ -767,18 +785,11 @@ const ConfigStore = {
         if (typeof source !== 'object') return source;
         if (Array.isArray(source)) return source;
         if (!base || typeof base !== 'object' || Array.isArray(base)) return deepClone(source);
-        const result = {};
-        const allKeys = new Set([...Object.keys(base), ...Object.keys(source)]);
-        for (const key of allKeys) {
+        const result = { ...base };
+        for (const key of Object.keys(source)) {
             if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
-            if (key in source) {
-                const srcVal = source[key];
-                if (srcVal === null) result[key] = null;
-                else if (typeof srcVal === 'object' && !Array.isArray(srcVal) &&
-                         base[key] && typeof base[key] === 'object' && !Array.isArray(base[key])) {
-                    result[key] = this._mergeStructural(base[key], srcVal, _depth + 1);
-                } else result[key] = srcVal;
-            } else result[key] = base[key];
+            const value = source[key];
+            result[key] = value === null ? null : this._mergeStructural(base[key], value, _depth + 1);
         }
         return result;
     },
@@ -1349,22 +1360,25 @@ const EventBus = {
  * ═══════════════════════════════════════════════════════════ */
 const MediaStore = {
     _instances: new Map(), _mediaMap: new WeakMap(), _activeId: null,
-    _idCounter: 0, _subs: new Map(), _subsSorted: new Map(), _subsDirty: new Set(),
-    _listCache: null, _listDirty: true, _onRemove: null,
+    _idCounter: 0, _subs: new Map(), _subsSorted: new Map(),
+    _listCache: null, _onRemove: null,
     subscribe(event, fn, { scope='external', priority=0 } = {}) {
         if (!this._subs.has(event)) this._subs.set(event, new Map());
         this._subs.get(event).set(fn, { scope, priority });
-        this._subsDirty.add(event);
-        return () => { this._subs.get(event)?.delete(fn); this._subsDirty.add(event); };
+        this._subsSorted.delete(event);
+        return () => {
+            this._subs.get(event)?.delete(fn);
+            this._subsSorted.delete(event);
+        };
     },
     _emit(event, data) {
-        const s = this._subs.get(event);
-        if (!s || s.size === 0) return;
-        if (this._subsDirty.has(event) || !this._subsSorted.has(event)) {
-            this._subsSorted.set(event, [...s.entries()].sort((a,b) => b[1].priority - a[1].priority));
-            this._subsDirty.delete(event);
+        let sorted = this._subsSorted.get(event);
+        if (!sorted) {
+            const subscribers = this._subs.get(event);
+            if (!subscribers?.size) return;
+            sorted = [...subscribers].sort((a, b) => b[1].priority - a[1].priority);
+            this._subsSorted.set(event, sorted);
         }
-        const sorted = [...this._subsSorted.get(event)];
         for (const [fn] of sorted) { try { fn(data); } catch(e){ Logger.warn('MediaStore:'+event,e); } }
     },
     emitPageEvent(event, data) {
@@ -1373,6 +1387,13 @@ const MediaStore = {
         this._emit(event, data);
     },
     notifyStateChange(record){ this._emit(APS_EVENTS.STATE_CHANGE, record); },
+    _insert(media, instance) {
+        const id = ++this._idCounter;
+        instance.id = id;
+        this._instances.set(id, instance);
+        this._mediaMap.set(media, id);
+        return id;
+    },
     add(media, instance) {
         if (this._mediaMap.has(media)) return this._mediaMap.get(media);
         if (this._instances.size >= CONST.MEDIA_STORE_HARD_CAP) {
@@ -1380,11 +1401,8 @@ const MediaStore = {
             return null;
         }
         Assert.invariant(Utils.isMedia(media), 'MediaStore.add: not a media element');
-        const id = ++this._idCounter;
-        instance.id = id;
-        this._instances.set(id, instance);
-        this._mediaMap.set(media, id);
-        this._listDirty = true;
+        const id = this._insert(media, instance);
+        this._listCache = null;
         this._emit(APS_EVENTS.INSTANCE_ADDED, { instance, id });
         return id;
     },
@@ -1393,13 +1411,12 @@ const MediaStore = {
         for (const { media, instance } of entries) {
             if (this._mediaMap.has(media)) { ids.push(this._mediaMap.get(media)); continue; }
             if (this._instances.size >= CONST.MEDIA_STORE_HARD_CAP) break;
-            const id = ++this._idCounter;
-            instance.id = id;
-            this._instances.set(id, instance);
-            this._mediaMap.set(media, id);
-            ids.push(id);
+            ids.push(this._insert(media, instance));
         }
-        if (ids.length > 0) { this._listDirty = true; this._emit(APS_EVENTS.INSTANCE_ADDED_BATCH, {count:ids.length,ids}); }
+        if (ids.length > 0) {
+            this._listCache = null;
+            this._emit(APS_EVENTS.INSTANCE_ADDED_BATCH, { count: ids.length, ids });
+        }
         return ids;
     },
     remove(media) {
@@ -1408,8 +1425,8 @@ const MediaStore = {
         const instance = this._instances.get(id);
         if (this._onRemove && instance) this._onRemove(instance);
         this._instances.delete(id); this._mediaMap.delete(media);
-        this._listDirty = true;
-        if (this._activeId === id) { this._activeId = null; this._emit(APS_EVENTS.ACTIVE_CHANGED, {old:id,current:null}); }
+        this._listCache = null;
+        if (this._activeId === id) this.setActive(null);
         this._emit(APS_EVENTS.INSTANCE_REMOVED, { instance, id });
     },
     setActive(id) {
@@ -1422,7 +1439,7 @@ const MediaStore = {
     getById(id){ return this._instances.get(id); },
     getActive(){ return this._activeId !== null ? this._instances.get(this._activeId) ?? null : null; },
     list() {
-        if (this._listDirty) { this._listCache = [...this._instances.values()]; this._listDirty = false; }
+        if (!this._listCache) this._listCache = [...this._instances.values()];
         return this._listCache;
     },
     forEach(fn){ for(const ins of this._instances.values()) fn(ins); },
@@ -1430,7 +1447,7 @@ const MediaStore = {
     clear() {
         this._instances.clear(); this._mediaMap = new WeakMap();
         this._activeId = null; this._subs.clear(); this._subsSorted.clear();
-        this._subsDirty.clear(); this._listCache = null; this._listDirty = true;
+        this._listCache = null;
     },
     fullReset(){ this.clear(); }
 };
@@ -1624,18 +1641,7 @@ const Scheduler = {
     _running: false, _paused: false,
     lastTick: 0, scale: 1,
     _frameDelta: TIMING.FRAME_BUDGET_MS, _lastFrameTime: 0,
-    _cfgCache: null, _cfgVersion: -1,
     _hiddenSince: 0,
-
-    _cfg() {
-        const ver = ConfigStore.version;
-        if (this._cfgVersion !== ver || !this._cfgCache) {
-            this._cfgCache = getConfig();
-            this._cfgVersion = ver;
-        }
-        return this._cfgCache;
-    },
-    invalidateCfg() { this._cfgVersion = -1; },
 
     _siftUp(i) {
         const heap = this._heap;
@@ -1663,22 +1669,22 @@ const Scheduler = {
 
     _heapPush(task) { this._heap.push(task); this._siftUp(this._heap.length - 1); },
 
+    _isCurrent(task) { return !task.cancelled && this._taskMap.get(task.id) === task; },
+
     _rebuildHeap() {
-        this._heap = this._heap.filter(task => !task.cancelled && this._taskMap.get(task.id) === task);
+        this._heap = this._heap.filter(task => this._isCurrent(task));
         for (let i = (this._heap.length >> 1) - 1; i >= 0; i--) this._siftDown(i);
     },
 
     _heapPop() {
         while (this._heap.length > 0) {
-            if (this._heap.length === 1) {
-                const t = this._heap.pop();
-                if (!t.cancelled && this._taskMap.get(t.id) === t) return t;
-                continue;
-            }
             const top = this._heap[0];
-            this._heap[0] = this._heap.pop();
-            this._siftDown(0);
-            if (!top.cancelled && this._taskMap.get(top.id) === top) return top;
+            const last = this._heap.pop();
+            if (this._heap.length) {
+                this._heap[0] = last;
+                this._siftDown(0);
+            }
+            if (this._isCurrent(top)) return top;
         }
         return null;
     },
@@ -1770,10 +1776,39 @@ const Scheduler = {
         }
     },
 
+    _runTask(task, now, telemetryEnabled) {
+        const runs = task._compensateCount > 0 ? 1 + task._compensateCount : 1;
+        for (let i = 0; i < runs; i++) {
+            if (this._paused || !this._isCurrent(task)) break;
+            try {
+                const start = telemetryEnabled ? Clock.mono() : 0;
+                task.fn(now);
+                task.errorCount = 0;
+                if (telemetryEnabled) {
+                    const elapsed = Clock.mono() - start;
+                    Telemetry.perfMetrics.taskStats.totalExecutions++;
+                    if (elapsed > LIMITS.SCHEDULER_TICK_BUDGET_MS) {
+                        Telemetry.push({ type: 'slow-task', id: task.id, ms: Math.round(elapsed * 10) / 10 });
+                        Telemetry.perfMetrics.taskStats.slowTasks++;
+                    }
+                }
+            } catch (e) {
+                task.errorCount++;
+                Logger.warn('sched:' + task.id, e);
+                CircuitBreaker.record();
+                if (task.errorCount > CONST.TASK_MAX_CONSECUTIVE_ERRORS) {
+                    this.unregister(task.id);
+                    break;
+                }
+            }
+        }
+        task._compensateCount = 0;
+    },
+
     _tick(now) {
         if (this._taskMap.size === 0) return;
 
-        const cfg = this._cfg();
+        const cfg = getConfig();
         const t0 = Clock.mono();
         const telemetryEnabled = cfg.telemetry.enabled;
         this._updateFPS(now);
@@ -1793,43 +1828,15 @@ const Scheduler = {
                 continue;
             }
 
-            if (!vis && task.backgroundSkip && !task.critical) {
+            const skipForVisibility = vis ? task.foregroundSkip : task.backgroundSkip;
+            if (skipForVisibility && !task.critical) {
                 task.nextRun = now + this._interval(task) * bgMult * this.scale;
                 this._heapPush(task);
                 continue;
             }
-            if (vis && task.foregroundSkip && !task.critical) {
-                task.nextRun = now + this._interval(task) * this.scale;
-                this._heapPush(task);
-                continue;
-            }
 
-            const runs = task._compensateCount > 0 ? task._compensateCount + 1 : 1;
-            for (let r = 0; r < runs; r++) {
-                if (this._paused || task.cancelled || this._taskMap.get(task.id) !== task) break;
-                try {
-                    const taskT0 = Clock.mono();
-                    task.fn(now);
-                    task.errorCount = 0;
-                    /* [NEW-D6] Task execution stats */
-                    const elapsed = Clock.mono() - taskT0;
-                    if (telemetryEnabled) {
-                        Telemetry.perfMetrics.taskStats.totalExecutions++;
-                        if (elapsed > LIMITS.SCHEDULER_TICK_BUDGET_MS) {
-                            Telemetry.push({ type: 'slow-task', id: task.id, ms: Math.round(elapsed * 10) / 10 });
-                            Telemetry.perfMetrics.taskStats.slowTasks++;
-                        }
-                    }
-                } catch (e) {
-                    task.errorCount++;
-                    Logger.warn('sched:' + task.id, e);
-                    CircuitBreaker.record();
-                    if (task.errorCount > CONST.TASK_MAX_CONSECUTIVE_ERRORS) { this.unregister(task.id); break; }
-                }
-            }
-            task._compensateCount = 0;
-
-            if (task.cancelled || this._taskMap.get(task.id) !== task) continue;
+            this._runTask(task, now, telemetryEnabled);
+            if (!this._isCurrent(task)) continue;
 
             const effectiveMult = (task.critical && cfg.scheduler.priorityBoost) ? 1 : bgMult;
             task.nextRun = now + this._interval(task) * effectiveMult * cpuMult * this.scale;
@@ -1886,9 +1893,10 @@ const Scheduler = {
     },
 
     _getNextDelay() {
-        if (this._heap.length === 0) return this._cfg().scheduler.background;
+        const background = getConfig().scheduler.background;
+        if (this._heap.length === 0) return background;
         const nearest = this._heap[0].nextRun - Clock.mono();
-        return Math.max(TIMING.MIN_SCHEDULER_DELAY, Math.min(nearest, this._cfg().scheduler.background));
+        return Math.max(TIMING.MIN_SCHEDULER_DELAY, Math.min(nearest, background));
     },
 
     _stopLoop() {
@@ -2843,76 +2851,88 @@ const MediaRegistry = {
 
 /* ═══════════════════════════════════════════════════════════
  * §22  Unified Discovery
- * @provides: DOMQuery, ShadowObserver, Discovery
+ * @provides: ShadowObserver, Discovery
  * ═══════════════════════════════════════════════════════════ */
-
-const DOMQuery = {
-    find(root) {
-        if (!root) return [];
-        const results = [];
-        try {
-            const direct = root.querySelectorAll?.('video,audio');
-            if (direct) for (const m of direct) results.push(m);
-        } catch (e) { Logger.trace('DOMQuery.find', e); }
-        return results;
-    }
-};
 
 const ShadowObserver = {
     _observers: new WeakMap(),
+    _active: new Set(),
+    // A detached shadow tree can disappear without a removal record.
+    _collectedRoots: new FinalizationRegistry(observer => ShadowObserver._active.delete(observer)),
     _visited: new WeakSet(),
 
     isVisited(shadowRoot) { return this._visited.has(shadowRoot); },
-    markVisited(shadowRoot) { this._visited.add(shadowRoot); },
+    invalidateAll() { this._visited = new WeakSet(); },
 
-    observe(shadowRoot, onMediaAdded, onMediaRemoved) {
+    observe(shadowRoot) {
+        this._visited.add(shadowRoot);
         if (this._observers.has(shadowRoot)) return;
         try {
-            const mo = new MutationObserver(records => {
-                for (const rec of records) {
-                    for (const node of rec.addedNodes) {
-                        if (!(node instanceof Element)) continue;
-                        if (Utils.isMedia(node)) { onMediaAdded(node); continue; }
-                        if (node.querySelectorAll) {
-                            for (const m of node.querySelectorAll('video,audio')) onMediaAdded(m);
-                        }
-                        if (node.shadowRoot && !this._visited.has(node.shadowRoot)) {
-                            this._visited.add(node.shadowRoot);
-                            this.observe(node.shadowRoot, onMediaAdded, onMediaRemoved);
-                        }
-                    }
-                    for (const node of rec.removedNodes) {
-                        if (Utils.isMedia(node)) onMediaRemoved(node);
-                    }
-                }
-            });
+            const mo = new MutationObserver(this._handleMutations);
             mo.observe(shadowRoot, { childList: true, subtree: true });
             this._observers.set(shadowRoot, mo);
+            this._active.add(mo);
+            this._collectedRoots.register(shadowRoot, mo, mo);
         } catch (e) { Logger.trace('ShadowObserver.observe', e); }
+    },
+
+    _handleMutations(records) {
+        for (const rec of records) {
+            for (const node of rec.addedNodes) {
+                if (!(node instanceof Element)) continue;
+                if (Utils.isMedia(node)) { MediaRegistry.add(node); continue; }
+                if (node.querySelectorAll) {
+                    for (const media of node.querySelectorAll('video,audio')) MediaRegistry.add(media);
+                }
+                if (node.shadowRoot && !ShadowObserver.isVisited(node.shadowRoot)) {
+                    ShadowObserver.observe(node.shadowRoot);
+                }
+            }
+            for (const node of rec.removedNodes) {
+                if (Utils.isMedia(node)) MediaRegistry.remove(node);
+            }
+        }
     },
 
     disconnect(shadowRoot) {
         const mo = this._observers.get(shadowRoot);
-        if (mo) { mo.disconnect(); this._observers.delete(shadowRoot); }
+        if (mo) {
+            mo.disconnect();
+            this._collectedRoots.unregister(mo);
+            this._active.delete(mo);
+            this._observers.delete(shadowRoot);
+        }
         this._visited.delete(shadowRoot);
     },
 
     reset() {
-        for (const mo of this._observers.values()) mo.disconnect();
+        for (const mo of this._active) {
+            mo.disconnect();
+            this._collectedRoots.unregister(mo);
+        }
+        this._active.clear();
         this._observers = new WeakMap();
-        this._visited = new WeakSet();
+        this.invalidateAll();
     }
 };
 
 const Discovery = {
-    find(root, depth = 0, incremental = true) {
-        if (!root) return [];
+    find(root, depth = 0, incremental = true, results = []) {
+        if (!root) return results;
         const cfg = getConfig();
-        const results = DOMQuery.find(root);
+        try {
+            const direct = root.querySelectorAll?.('video,audio');
+            if (direct) for (const media of direct) results.push(media);
+        } catch (e) { Logger.trace('DOMQuery.find', e); }
         if (cfg.scanner.shadow && depth < cfg.shadow.maxDepth) {
             this._walkShadowHosts(root, depth, incremental, results);
         }
         return results;
+    },
+
+    findInShadow(root, depth, incremental = true, results = []) {
+        ShadowObserver.observe(root);
+        return this.find(root, depth, incremental, results);
     },
 
     _walkShadowHosts(root, depth, incremental, results) {
@@ -2931,16 +2951,8 @@ const Discovery = {
             let node = walker.nextNode();
             while (node && count < cfg.scanner.maxNodes) {
                 count++;
-                if (node.shadowRoot) {
-                    if (incremental && ShadowObserver.isVisited(node.shadowRoot)) {
-                        node = walker.nextNode(); continue;
-                    }
-                    ShadowObserver.markVisited(node.shadowRoot);
-                    ShadowObserver.observe(node.shadowRoot,
-                        m => MediaRegistry.add(m),
-                        m => MediaRegistry.remove(m));
-                    const nested = this.find(node.shadowRoot, depth + 1, incremental);
-                    for (const m of nested) results.push(m);
+                if (node.shadowRoot && !(incremental && ShadowObserver.isVisited(node.shadowRoot))) {
+                    this.findInShadow(node.shadowRoot, depth + 1, incremental, results);
                 }
                 node = walker.nextNode();
             }
@@ -2960,23 +2972,11 @@ const Discovery = {
             if (count >= cfg.scanner.maxNodes) { Telemetry.perfMetrics.scanNodeHits++; break; }
             if (el.shadowRoot) {
                 if (incremental && ShadowObserver.isVisited(el.shadowRoot)) continue;
-                ShadowObserver.markVisited(el.shadowRoot);
-                ShadowObserver.observe(el.shadowRoot,
-                    m => MediaRegistry.add(m),
-                    m => MediaRegistry.remove(m));
-                const nested = this.find(el.shadowRoot, depth + 1, incremental);
-                for (const m of nested) results.push(m);
+                this.findInShadow(el.shadowRoot, depth + 1, incremental, results);
             }
             count++;
         }
-    },
-
-    markVisited(shadowRoot) { ShadowObserver.markVisited(shadowRoot); },
-    isVisited(shadowRoot) { return ShadowObserver.isVisited(shadowRoot); },
-    disconnectShadow(shadowRoot) { ShadowObserver.disconnect(shadowRoot); },
-    invalidate(shadowRoot) { ShadowObserver._visited.delete(shadowRoot); },
-    invalidateAll() { ShadowObserver._visited = new WeakSet(); },
-    reset() { ShadowObserver.reset(); }
+    }
 };
 
 /* ═══════════════════════════════════════════════════════════
@@ -2984,7 +2984,7 @@ const Discovery = {
  * @provides: MediaScanner
  * ═══════════════════════════════════════════════════════════ */
 const MediaScanner = {
-    running: false, queue: [], _queueSet: new Set(), _lastFullScan: 0,
+    running: false, queue: new Set(), _lastFullScan: 0,
 
     scan(root = document, force = false) {
         if (!root) return;
@@ -2997,7 +2997,7 @@ const MediaScanner = {
         if (cfg.telemetry.enabled) Telemetry.perfMetrics.scanCount++;
         Utils.safe(() => {
             const t0 = cfg.telemetry.enabled ? Clock.mono() : 0;
-            if (force) Discovery.invalidateAll();
+            if (force) ShadowObserver.invalidateAll();
             const list = Discovery.find(root, 0, !force);
             for (const m of list) this.enqueue(m);
             this.process();
@@ -3007,9 +3007,7 @@ const MediaScanner = {
     },
 
     enqueue(media) {
-        if (!Utils.isMedia(media) || this._queueSet.has(media)) return;
-        this._queueSet.add(media);
-        this.queue.push(media);
+        if (Utils.isMedia(media)) this.queue.add(media);
     },
 
     process() {
@@ -3018,19 +3016,17 @@ const MediaScanner = {
         const cfg = getConfig();
         const run = () => {
             let count = 0;
-            let head = 0;
-            while (head < this.queue.length && count < cfg.scanner.chunk) {
-                const m = this.queue[head++];
-                this._queueSet.delete(m);
-                MediaRegistry.add(m);
+            for (const media of this.queue) {
+                if (count >= cfg.scanner.chunk) break;
+                this.queue.delete(media);
+                MediaRegistry.add(media);
                 count++;
             }
-            if (head > 0) this.queue.splice(0, head);
-            if (this.queue.length) {
+            if (this.queue.size) {
                 if (typeof scheduler !== 'undefined' && scheduler.postTask) {
-                    scheduler.postTask(() => run(), { priority: 'background', delay: cfg.scanner.delay });
+                    scheduler.postTask(run, { priority: 'background', delay: cfg.scanner.delay });
                 } else if (typeof requestIdleCallback === 'function') {
-                    requestIdleCallback(() => run(), { timeout: cfg.scanner.delay * 5 });
+                    requestIdleCallback(run, { timeout: cfg.scanner.delay * 5 });
                 } else {
                     setTimeout(run, cfg.scanner.delay);
                 }
@@ -3106,23 +3102,15 @@ const DOMObserver = {
             }
         }
         if (node.shadowRoot) {
-            Discovery.markVisited(node.shadowRoot);
-            ShadowObserver.observe(node.shadowRoot,
-                m => MediaRegistry.add(m),
-                m => MediaRegistry.remove(m));
-            for (const m of Discovery.find(node.shadowRoot, 1)) MediaRegistry.add(m);
+            for (const m of Discovery.findInShadow(node.shadowRoot, 1)) MediaRegistry.add(m);
         } else if (node.querySelectorAll && node.childElementCount > 0) {
             try {
                 const els = node.querySelectorAll(':defined');
                 let n = 0;
                 for (const el of els) {
                     if (n++ > LIMITS.SHADOW_SUBTREE_WALK_MAX) break;
-                    if (el.shadowRoot && !Discovery.isVisited(el.shadowRoot)) {
-                        Discovery.markVisited(el.shadowRoot);
-                        ShadowObserver.observe(el.shadowRoot,
-                            m => MediaRegistry.add(m),
-                            m => MediaRegistry.remove(m));
-                        for (const m of Discovery.find(el.shadowRoot, 1)) MediaRegistry.add(m);
+                    if (el.shadowRoot && !ShadowObserver.isVisited(el.shadowRoot)) {
+                        for (const m of Discovery.findInShadow(el.shadowRoot, 1)) MediaRegistry.add(m);
                     }
                 }
             } catch (e) { Logger.trace('_handleAddedNode shadow', e); }
@@ -3136,14 +3124,14 @@ const DOMObserver = {
                 node.querySelectorAll('video,audio').forEach(m => MediaRegistry.remove(m));
             } catch (e) { Logger.trace('_handleRemovedNode', e); }
         }
-        if (node.shadowRoot) Discovery.disconnectShadow(node.shadowRoot);
+        if (node.shadowRoot) ShadowObserver.disconnect(node.shadowRoot);
         if (node.querySelectorAll) {
             try {
                 const els = node.querySelectorAll(':defined');
                 let n = 0;
                 for (const el of els) {
                     if (n++ > LIMITS.SHADOW_SUBTREE_WALK_MAX) break;
-                    if (el.shadowRoot) Discovery.disconnectShadow(el.shadowRoot);
+                    if (el.shadowRoot) ShadowObserver.disconnect(el.shadowRoot);
                 }
             } catch (e) { Logger.trace('_handleRemovedNode shadow', e); }
         }
@@ -4129,6 +4117,37 @@ const RecoveryDispatcher = {
         });
     },
 
+    _orderedRequests() {
+        const now = Clock.wall();
+        const items = [...this._queue.values()];
+        for (const item of items) {
+            if (now - item.agedAt >= TIMING.PRIORITY_AGE_INTERVAL &&
+                item.priority < THRESHOLDS.MAX_AGED_PRIORITY) {
+                item.priority++;
+                item.agedAt = now;
+            }
+        }
+        return items.sort((a, b) => b.priority - a.priority || a.ts - b.ts);
+    },
+
+    _start(instance, reason) {
+        const media = instance.media;
+        this._queue.delete(media);
+        // Defer execution until the slot is visible to reentrant requests.
+        const attempt = Promise.resolve().then(() => Utils.safeAsync(
+            () => this._stopped || APS.destroyed ? false : this._executor(instance, reason),
+            'dispatch:' + reason
+        )).then(result => {
+            if (this._stopped || APS.destroyed) return;
+            if (result.ok && result.value === true) CircuitBreaker.recordSuccess();
+            else CircuitBreaker.recordFailure();
+        }).finally(() => {
+            this._inflight.delete(media);
+            if (this._queue.size > 0) this._scheduleFlush();
+        });
+        this._inflight.set(media, attempt);
+    },
+
     _flush() {
         if (this._flushing || this._stopped || APS.destroyed) return;
         if (!getConfig().recovery.enabled) { this.clear(); return; }
@@ -4136,19 +4155,7 @@ const RecoveryDispatcher = {
             this._inflight.size >= LIMITS.RECOVERY_MAX_CONCURRENT || !CircuitBreaker.canRequest()) return;
         this._flushing = true;
         try {
-            const now = Clock.wall();
-            for (const [, item] of this._queue) {
-                if (now - item.agedAt >= TIMING.PRIORITY_AGE_INTERVAL &&
-                    item.priority < THRESHOLDS.MAX_AGED_PRIORITY) {
-                    item.priority++;
-                    item.agedAt = now;
-                }
-            }
-
-            const items = [...this._queue.values()]
-                .sort((a, b) => b.priority - a.priority || a.ts - b.ts);
-            for (const item of items) {
-                const { instance, reason } = item;
+            for (const { instance, reason } of this._orderedRequests()) {
                 const media = instance.media;
                 if (instance.userPaused || instance.state === MEDIA_STATE.DESTROYED ||
                     !media.isConnected || this._inflight.has(media) || !RecoveryThrottle.canAttempt(media)) {
@@ -4158,20 +4165,7 @@ const RecoveryDispatcher = {
                 if (this._inflight.size >= LIMITS.RECOVERY_MAX_CONCURRENT ||
                     !CircuitBreaker.canRequest() || !RecoveryBudget.canProceed()) break;
                 if (!CircuitBreaker.allowRequest()) break;
-                this._queue.delete(media);
-                // Register the slot before invoking user-provided strategy code.
-                const p = Promise.resolve().then(() => Utils.safeAsync(
-                    () => this._stopped || APS.destroyed ? false : this._executor(instance, reason),
-                    'dispatch:' + reason
-                )).then(result => {
-                    if (this._stopped || APS.destroyed) return;
-                    if (result.ok && result.value === true) CircuitBreaker.recordSuccess();
-                    else CircuitBreaker.recordFailure();
-                }).finally(() => {
-                    this._inflight.delete(media);
-                    if (this._queue.size > 0) this._scheduleFlush();
-                });
-                this._inflight.set(media, p);
+                this._start(instance, reason);
             }
         } finally {
             this._flushing = false;
@@ -5487,11 +5481,8 @@ const PerformanceMonitor = {
     measure() {
         const fps = PerfState.fps;
         this.samples.push(fps);
-        const { sum, count } = this.samples.aggregate(
-            (acc, v) => ({ sum: acc.sum + v, count: acc.count + 1 }),
-            { sum: 0, count: 0 }
-        );
-        const avg = count > 0 ? sum / count : 60;
+        const sum = this.samples.reduce((total, sample) => total + sample, 0);
+        const avg = sum / this.samples.length;
         if (avg < THRESHOLDS.FPS_HIGH_LOAD) PerfState.cpu = 'high';
         else if (avg < THRESHOLDS.FPS_MEDIUM_LOAD) PerfState.cpu = 'medium';
         else PerfState.cpu = 'normal';
@@ -5599,13 +5590,11 @@ const RuntimeMonitor = {
  * @provides: Lifecycle
  * ═══════════════════════════════════════════════════════════ */
 const Lifecycle = {
-    _pageshowHandler: null,
-    _focusHandler: null,
-    _onlineHandler: null,
-    _offlineHandler: null,
-    _resumeHandler: null,
-    _errorHandler: null,
-    _rejectionHandler: null,
+    _listeners: new AbortController(),
+
+    listen(target, type, handler) {
+        target.addEventListener(type, handler, { capture: true, signal: this._listeners.signal });
+    },
 
     destroy() {
         if (APS.destroyed) return;
@@ -5677,7 +5666,7 @@ const Lifecycle = {
                 ins.ac.abort();
             }
             IntentEngine._observer?.disconnect();
-            Discovery.reset();
+            ShadowObserver.reset();
             StateMachine.cleanupAll();
         })) return;
 
@@ -5689,22 +5678,7 @@ const Lifecycle = {
         })) return;
 
         /* Phase 8: Remove global listeners */
-        if (!phase('remove-listeners', () => {
-            if (this._pageshowHandler)
-                window.removeEventListener('pageshow', this._pageshowHandler, true);
-            if (this._focusHandler)
-                window.removeEventListener('focus', this._focusHandler, true);
-            if (this._onlineHandler)
-                window.removeEventListener('online', this._onlineHandler, true);
-            if (this._offlineHandler)
-                window.removeEventListener('offline', this._offlineHandler, true);
-            if (this._resumeHandler)
-                document.removeEventListener('resume', this._resumeHandler, true);
-            if (this._errorHandler)
-                window.removeEventListener('error', this._errorHandler, true);
-            if (this._rejectionHandler)
-                window.removeEventListener('unhandledrejection', this._rejectionHandler, true);
-        })) return;
+        if (!phase('remove-listeners', () => this._listeners.abort())) return;
 
         /* Phase 9: Final cleanup */
         phase('final-cleanup', () => {
@@ -5723,23 +5697,17 @@ const Lifecycle = {
  * @provides: setupErrorIsolate
  * ═══════════════════════════════════════════════════════════ */
 function setupErrorIsolate() {
-    Lifecycle._errorHandler = (e) => {
-        RuntimeState.errors++;
-        const rm = ServiceContainer.get('runtimeMonitor');
-        if (rm?.stats) rm.stats.errors++;
-        CircuitBreaker.record();
-        if (getConfig().debug) Logger.error('error', e.message);
-    };
-    window.addEventListener('error', Lifecycle._errorHandler, true);
-
-    Lifecycle._rejectionHandler = (e) => {
-        RuntimeState.errors++;
-        const rm = ServiceContainer.get('runtimeMonitor');
-        if (rm?.stats) rm.stats.errors++;
-        CircuitBreaker.record();
-        if (getConfig().debug) Logger.error('promise', e.reason);
-    };
-    window.addEventListener('unhandledrejection', Lifecycle._rejectionHandler, true);
+    function listen(type, label, detail) {
+        Lifecycle.listen(window, type, event => {
+            RuntimeState.errors++;
+            const monitor = ServiceContainer.get('runtimeMonitor');
+            if (monitor?.stats) monitor.stats.errors++;
+            CircuitBreaker.record();
+            if (getConfig().debug) Logger.error(label, event[detail]);
+        });
+    }
+    listen('error', 'error', 'message');
+    listen('unhandledrejection', 'promise', 'reason');
 }
 
 /* ═══════════════════════════════════════════════════════════
@@ -5751,6 +5719,11 @@ function setupErrorIsolate() {
  * ═══════════════════════════════════════════════════════════ */
 function mountDebugAPI() {
     if (!getConfig().debug) return;
+
+    function resolveMedia(media) {
+        if (typeof media !== 'string') return media;
+        return MediaStore.list().find(instance => instance.media.currentSrc === media)?.media;
+    }
 
     const debugQueries = {
         lifecycle()       { return APS.lifecycle; },
@@ -5832,9 +5805,7 @@ function mountDebugAPI() {
             return result;
         },
         containerScoreDetail(media) {
-            const m = typeof media === 'string'
-                ? MediaStore.list().find(i => i.media.currentSrc === media)?.media
-                : media;
+            const m = resolveMedia(media);
             if (!m) return null;
             const cached = IntentEngine._containerCache.get(m);
             const styleResult = IntentEngine._styleResults.get(m);
@@ -5847,9 +5818,7 @@ function mountDebugAPI() {
             };
         },
         playerContainer(media) {
-            const m = typeof media === 'string'
-                ? MediaStore.list().find(i => i.media.currentSrc === media)?.media
-                : media;
+            const m = resolveMedia(media);
             if (!m) return null;
             const container = PlayerDOMUtils.getContainer(m);
             if (!container) return null;
@@ -5861,16 +5830,12 @@ function mountDebugAPI() {
             };
         },
         hasCustomControls(media) {
-            const m = typeof media === 'string'
-                ? MediaStore.list().find(i => i.media.currentSrc === media)?.media
-                : media;
+            const m = resolveMedia(media);
             if (!m) return false;
             return PlayerDOMUtils.hasCustomControls(m);
         },
         bufferPrediction(media) {
-            const m = typeof media === 'string'
-                ? MediaStore.list().find(i => i.media.currentSrc === media)?.media
-                : media;
+            const m = resolveMedia(media);
             if (!m) return null;
             const ins = MediaStore.get(m);
             if (!ins) return null;
@@ -5881,9 +5846,7 @@ function mountDebugAPI() {
         },
         configDirtyPaths()  { return ConfigStore.dirtyPaths; },
         recoveryThrottle(media) {
-            const m = typeof media === 'string'
-                ? MediaStore.list().find(i => i.media.currentSrc === media)?.media
-                : media;
+            const m = resolveMedia(media);
             if (!m) return null;
             return RecoveryThrottle.getState(m);
         },
@@ -5940,7 +5903,6 @@ function mountDebugAPI() {
         },
         resetConfigPath(path) {
             ConfigStore.resetPath(path);
-            Scheduler.invalidateCfg();
             return 'Config path "' + path + '" reset to default';
         },
         resetCircuitBreaker() { CircuitBreaker.reset(); return 'Circuit breaker reset'; },
@@ -5948,7 +5910,7 @@ function mountDebugAPI() {
 
         /* ── Extended diagnostics ────────────────────────────── */
         resetShadowCache() {
-            Discovery.reset();
+            ShadowObserver.reset();
             return 'Shadow DOM cache reset';
         },
         flushDirty() {
@@ -5999,65 +5961,49 @@ function mountDebugAPI() {
  * ═══════════════════════════════════════════════════════════ */
 const ConfigValidator = {
     _rules: {
-        'recovery.retry':              { type: 'number', min: 1, max: 20 },
-        'recovery.interval':           { type: 'number', min: 1000, max: 120000 },
-        'recovery.timeout':            { type: 'number', min: 1000, max: 60000 },
-        'recovery.maxBackoff':         { type: 'number', min: 5000, max: 300000 },
-        'recovery.recoveringTimeout':  { type: 'number', min: 5000, max: 120000 },
-        'recovery.maxLevel':           { type: 'number', min: 1, max: 10 },
-        'recovery.confidence':         { type: 'number', min: 0, max: 1 },
-        'recovery.verifyDelay':        { type: 'number', min: 0, max: 10000 },
-        'watchdog.interval':           { type: 'number', min: 1000, max: 60000 },
-        'watchdog.timeout':            { type: 'number', min: 2000, max: 60000 },
-        'scheduler.foreground':        { type: 'number', min: 100, max: 10000 },
-        'scheduler.background':        { type: 'number', min: 500, max: 30000 },
-        'scanner.interval':            { type: 'number', min: 2000, max: 300000 },
-        'scanner.maxNodes':            { type: 'number', min: 50, max: 5000 },
-        'intent.threshold':            { type: 'number', min: 0.05, max: 0.95 },
-        'intent.history':              { type: 'number', min: 10, max: 500 },
-        'intent.multiPauseCount':      { type: 'number', min: 1, max: 10 },
-        'circuitBreaker.maxErrors':    { type: 'number', min: 5, max: 500 },
-        'circuitBreaker.windowMs':     { type: 'number', min: 5000, max: 300000 },
-        'circuitBreaker.cooldownMs':   { type: 'number', min: 5000, max: 300000 },
-        'telemetry.bufferSize':        { type: 'number', min: 50, max: 5000 },
-        'filters.maxManaged':          { type: 'number', min: 1, max: 50 },
-        'shadow.maxDepth':             { type: 'number', min: 1, max: 12 },
-        'health.interval':             { type: 'number', min: 2000, max: 120000 },
-        'antiDetect.stealth':          { type: 'string', enum: ['none', 'basic', 'paranoid'] },
-        'shield.stopPropagation':      { type: 'string', enum: ['passive', 'aggressive'] },
-        'recovery.strategyChain':      {
-            type: 'array',
-            validate: (arr) => Array.isArray(arr) && arr.every(s => typeof s === 'string' && s.length < CONST.CONFIG_STR_MAX_LEN)
-        },
-        'filters.blacklist': {
-            type: 'array',
-            validate: (arr) => Array.isArray(arr) && arr.every(s => typeof s === 'string' && s.length < CONST.CONFIG_ARRAY_STR_MAX_LEN)
-        },
-        'filters.whitelist': {
-            type: 'array',
-            validate: (arr) => Array.isArray(arr) && arr.every(s => typeof s === 'string' && s.length < CONST.CONFIG_ARRAY_STR_MAX_LEN)
-        }
+        'recovery.retry':              { min: 1, max: 20 },
+        'recovery.interval':           { min: 1000, max: 120000 },
+        'recovery.timeout':            { min: 1000, max: 60000 },
+        'recovery.maxBackoff':         { min: 5000, max: 300000 },
+        'recovery.recoveringTimeout':  { min: 5000, max: 120000 },
+        'recovery.maxLevel':           { min: 1, max: 10 },
+        'recovery.confidence':         { min: 0, max: 1 },
+        'recovery.verifyDelay':        { min: 0, max: 10000 },
+        'watchdog.interval':           { min: 1000, max: 60000 },
+        'watchdog.timeout':            { min: 2000, max: 60000 },
+        'scheduler.foreground':        { min: 100, max: 10000 },
+        'scheduler.background':        { min: 500, max: 30000 },
+        'scanner.interval':            { min: 2000, max: 300000 },
+        'scanner.maxNodes':            { min: 50, max: 5000 },
+        'intent.threshold':            { min: 0.05, max: 0.95 },
+        'intent.history':              { min: 10, max: 500 },
+        'intent.multiPauseCount':      { min: 1, max: 10 },
+        'circuitBreaker.maxErrors':    { min: 5, max: 500 },
+        'circuitBreaker.windowMs':     { min: 5000, max: 300000 },
+        'circuitBreaker.cooldownMs':   { min: 5000, max: 300000 },
+        'telemetry.bufferSize':        { min: 50, max: 5000 },
+        'filters.maxManaged':          { min: 1, max: 50 },
+        'shadow.maxDepth':             { min: 1, max: 12 },
+        'health.interval':             { min: 2000, max: 120000 },
+        'antiDetect.stealth':          { enum: ['none', 'basic', 'paranoid'] },
+        'shield.stopPropagation':      { enum: ['passive', 'aggressive'] },
+        'recovery.strategyChain':      { maxItemLength: CONST.CONFIG_STR_MAX_LEN },
+        'filters.blacklist':           { maxItemLength: CONST.CONFIG_ARRAY_STR_MAX_LEN },
+        'filters.whitelist':           { maxItemLength: CONST.CONFIG_ARRAY_STR_MAX_LEN }
     },
 
     validate(patch) {
         const errors = [];
-        this._validateShape(patch, DEFAULTS, '', errors, new WeakSet());
+        const settings = new Map();
+        this._collectSettings(patch, DEFAULTS, '', settings, errors, new WeakSet());
         if (errors.length) return { ok: false, errors, value: patch };
-        const flat = this._flatten(patch);
         for (const [path, rule] of Object.entries(this._rules)) {
-            if (!(path in flat)) continue;
-            const val = flat[path];
-            const actualType = Array.isArray(val) ? 'array' : typeof val;
-            if (actualType !== rule.type) {
-                errors.push(path + ': expected ' + rule.type + ', got ' + actualType); continue;
-            }
-            if (rule.type === 'number' && !isFinite(val)) {
-                errors.push(path + ': value is NaN or Infinity'); continue;
-            }
+            if (!settings.has(path)) continue;
+            const val = settings.get(path);
             if (rule.enum && !rule.enum.includes(val)) {
                 errors.push(path + ': value "' + val + '" not in [' + rule.enum.join(', ') + ']'); continue;
             }
-            if (rule.validate && !rule.validate(val)) {
+            if (rule.maxItemLength && !val.every(item => typeof item === 'string' && item.length < rule.maxItemLength)) {
                 errors.push(path + ': custom validation failed'); continue;
             }
             if (rule.min !== undefined && val < rule.min)
@@ -6065,26 +6011,14 @@ const ConfigValidator = {
             if (rule.max !== undefined && val > rule.max)
                 errors.push(path + ': ' + val + ' > max ' + rule.max);
         }
-        const defaultsFlat = this._flatten(DEFAULTS);
-        for (const [path, val] of Object.entries(flat)) {
-            if (!(path in defaultsFlat)) {
-                errors.push(path + ': unknown config key'); continue;
-            }
-            const expectedType = typeof defaultsFlat[path];
-            const actualType = typeof val;
-            if (Array.isArray(defaultsFlat[path])) {
-                if (!Array.isArray(val)) errors.push(path + ': expected array, got ' + actualType);
-            } else if (actualType !== expectedType && val !== null) {
-                errors.push(path + ': expected ' + expectedType + ', got ' + actualType);
-            }
-        }
         return { ok: errors.length === 0, errors, value: patch };
     },
 
-    _validateShape(value, schema, path, errors, ancestors) {
+    _collectSettings(value, schema, path, settings, errors, ancestors) {
         const label = path || 'config';
         if (Array.isArray(schema)) {
             if (!Array.isArray(value)) errors.push(label + ': expected array');
+            else settings.set(path, value);
             return;
         }
         if (schema && typeof schema === 'object') {
@@ -6103,7 +6037,7 @@ const ConfigValidator = {
                     errors.push(childPath + ': unknown config key');
                     continue;
                 }
-                this._validateShape(value[key], schema[key], childPath, errors, ancestors);
+                this._collectSettings(value[key], schema[key], childPath, settings, errors, ancestors);
             }
             ancestors.delete(value);
             return;
@@ -6112,18 +6046,9 @@ const ConfigValidator = {
             errors.push(label + ': expected ' + typeof schema);
         } else if (typeof value === 'number' && !Number.isFinite(value)) {
             errors.push(label + ': expected finite number');
+        } else {
+            settings.set(path, value);
         }
-    },
-
-    _flatten(obj, prefix = '') {
-        const result = {};
-        for (const [k, v] of Object.entries(obj)) {
-            const path = prefix ? prefix + '.' + k : k;
-            if (v && typeof v === 'object' && !Array.isArray(v))
-                Object.assign(result, this._flatten(v, path));
-            else result[path] = v;
-        }
-        return result;
     }
 };
 
@@ -6136,7 +6061,6 @@ function configureRuntime(patch, { persist = false } = {}) {
         return { ok: false, errors: result.errors };
     }
     ConfigStore.patch(result.value);
-    Scheduler.invalidateCfg();
     PageBridge._compiledSource = null;
     Scheduler.rescheduleAll();
     ScoringPipeline.scheduleFullEval(0);
@@ -6536,7 +6460,6 @@ const CompositionRoot = {
                 if (performance.memory.usedJSHeapSize / jsHeapSizeLimit > THRESHOLDS.MEMORY_PRESSURE_RATIO) {
                     CacheManager.invalidateAll();
                 }
-                Scheduler.invalidateCfg();
             }
         }, CONST.MEMORY_GUARD_INTERVAL, 0, { backgroundSkip: false });
     },
@@ -6558,28 +6481,23 @@ const CompositionRoot = {
     },
 
     _bindGlobalEvents() {
-        Lifecycle._pageshowHandler = () =>
-            setTimeout(() => { recoverAll(); RecoveryDispatcher.flush(); }, TIMING.GLOBAL_RECOVER_DELAY);
-        Lifecycle._focusHandler = () =>
-            setTimeout(() => { recoverAll(); RecoveryDispatcher.flush(); }, TIMING.GLOBAL_RECOVER_DELAY);
-        Lifecycle._onlineHandler = () => {
+        const scheduleRecovery = () => setTimeout(() => {
+            recoverAll();
+            RecoveryDispatcher.flush();
+        }, TIMING.GLOBAL_RECOVER_DELAY);
+        Lifecycle.listen(window, 'pageshow', scheduleRecovery);
+        Lifecycle.listen(window, 'focus', scheduleRecovery);
+        Lifecycle.listen(window, 'online', () => {
             RuntimeState.online = true;
             EventBus.emit(APS_EVENTS.ONLINE_CHANGED, {});
-            setTimeout(() => { recoverAll(); RecoveryDispatcher.flush(); }, TIMING.GLOBAL_RECOVER_DELAY);
-        };
-        Lifecycle._offlineHandler = () => {
+            scheduleRecovery();
+        });
+        Lifecycle.listen(window, 'offline', () => {
             RuntimeState.online = false;
             EventBus.emit(APS_EVENTS.OFFLINE_CHANGED, {});
             Logger.log('Network offline – recovery paused until reconnect');
-        };
-        Lifecycle._resumeHandler = () =>
-            setTimeout(() => { recoverAll(); RecoveryDispatcher.flush(); }, TIMING.GLOBAL_RECOVER_DELAY);
-
-        window.addEventListener('pageshow', Lifecycle._pageshowHandler, true);
-        window.addEventListener('focus', Lifecycle._focusHandler, true);
-        window.addEventListener('online', Lifecycle._onlineHandler, true);
-        window.addEventListener('offline', Lifecycle._offlineHandler, true);
-        document.addEventListener('resume', Lifecycle._resumeHandler, true);
+        });
+        Lifecycle.listen(document, 'resume', scheduleRecovery);
 
         EventBus.on(APS_EVENTS.BUFFER_WARNING, (ins) => {
             if (!ins.recovering && !ins.media.paused && !ins.userPaused) {

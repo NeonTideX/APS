@@ -106,6 +106,28 @@ test('breaker cleanup never resumes a destroyed runtime', () => {
     assert.equal(h.context.APS.lifecycle, 'stopped');
 });
 
+test('shadow observers disconnect once and can be registered again after reset', () => {
+    const disconnected = [];
+    class MutationObserver {
+        observe(root) { this.root = root; }
+        disconnect() { disconnected.push(this.root); }
+    }
+    const source = section('const ShadowObserver =', 'const Discovery =');
+    const observer = vm.runInNewContext(source + '\nShadowObserver', { MutationObserver });
+    const first = { name: 'first' }, second = { name: 'second' };
+    observer.observe(first);
+    observer.observe(second);
+    observer.invalidateAll();
+    observer.observe(second);
+    observer.disconnect(first);
+    observer.reset();
+    assert.deepEqual(disconnected, [first, second]);
+    assert.equal(observer.isVisited(second), false);
+    observer.observe(second);
+    observer.reset();
+    assert.deepEqual(disconnected, [first, second, second]);
+});
+
 test('cached navigation preserves runtime and later permanent navigation destroys it', () => {
     const listeners = new Map();
     let destroyed = 0;
