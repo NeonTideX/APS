@@ -8,4 +8,4 @@ Include the affected version or commit, browser and installation method, reprodu
 
 The shared playback engine executes in the page context and stores data in the website's origin storage. The website can read or modify its own storage and interact with the page API. See the README for storage and compatibility details.
 
-The Chromium toolbar sends a fixed command to an isolated content script in the active tab. The relay accepts a bounded page response with a Boolean and three counts. Treat that status as page-provided information. The page can synthesize these events. The relay exposes no general browser operation, network proxy or privileged storage access.
+The Chromium toolbar opens a connection to an isolated content script for the lifetime of the panel. It accepts a fixed set of commands. The relay accepts bounded status messages with a Boolean and three counts. Treat that status as page-provided information. The page can synthesize these events. The relay exposes no general browser operation, network proxy or privileged storage access.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         AntiPause Suite V1
 // @namespace    aps-v23
-// @version      1.2.0
+// @version      1.3.0
 // @description  Recover unexpected media pauses with user-intent detection, playback monitoring, and background support.
 // @homepageURL  https://github.com/NeonTideX/APS
 // @supportURL   https://github.com/NeonTideX/APS/issues
@@ -22,8 +22,187 @@
 
 // Generated with npm run build. Edit the source modules.
 'use strict';
+"use strict";
 (() => {
-  // src/core.js
+  // src/core/model.ts
+  var RecoveryReason = Object.freeze({
+    AUTO_PAUSE: "auto_pause",
+    STALL: "stall",
+    BUFFER: "buffer",
+    BACKGROUND: "background",
+    ERROR: "error",
+    DRM: "drm",
+    BUFFER_LOW: "buffer_low",
+    NETWORK: "network",
+    MSE_ERROR: "mse_error",
+    DETACHED: "detached",
+    UNKNOWN: "unknown"
+  });
+  var RecoveryLevel = Object.freeze({
+    SOFT: 1,
+    BUFFER: 2,
+    STREAM: 3,
+    PLAYER: 4,
+    HARD: 5
+  });
+  var isObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+
+  // src/core/collections.ts
+  var LRUCache = class {
+    constructor(_maxSize) {
+      this._maxSize = _maxSize;
+    }
+    _maxSize;
+    _map = /* @__PURE__ */ new Map();
+    _earliestExpiry = Infinity;
+    set(key, value, ttl = Infinity) {
+      if (this._map.has(key)) this._map.delete(key);
+      else if (this._map.size >= this._maxSize) this._map.delete(this._map.keys().next().value);
+      const expireAt = ttl === Infinity || !isFinite(ttl) || ttl <= 0 ? Infinity : performance.now() + ttl;
+      this._map.set(key, { value, expireAt });
+      if (expireAt < this._earliestExpiry) this._earliestExpiry = expireAt;
+    }
+    _liveEntry(key) {
+      const entry = this._map.get(key);
+      if (entry && entry.expireAt !== Infinity && performance.now() > entry.expireAt) {
+        this._map.delete(key);
+        return void 0;
+      }
+      return entry;
+    }
+    get(key) {
+      const entry = this._liveEntry(key);
+      if (!entry) return void 0;
+      this._map.delete(key);
+      this._map.set(key, entry);
+      return entry.value;
+    }
+    has(key) {
+      return this._liveEntry(key) !== void 0;
+    }
+    invalidate(key) {
+      this._map.delete(key);
+    }
+    clear() {
+      this._map.clear();
+      this._earliestExpiry = Infinity;
+    }
+    get size() {
+      return this._map.size;
+    }
+    pruneExpired() {
+      const now = performance.now();
+      if (now < this._earliestExpiry) return;
+      let newEarliest = Infinity;
+      for (const [key, entry] of this._map) {
+        if (entry.expireAt !== Infinity && now > entry.expireAt) this._map.delete(key);
+        else if (entry.expireAt < newEarliest) newEarliest = entry.expireAt;
+      }
+      this._earliestExpiry = newEarliest;
+    }
+  };
+  var RingHistory = class _RingHistory {
+    _cap;
+    _buf;
+    _idx = 0;
+    _count = 0;
+    constructor(capacity) {
+      this._cap = Math.max(1, capacity | 0);
+      this._buf = new Array(this._cap);
+      this._idx = 0;
+      this._count = 0;
+    }
+    push(item) {
+      this._buf[this._idx] = item;
+      this._idx = (this._idx + 1) % this._cap;
+      if (this._count < this._cap) this._count++;
+    }
+    resize(capacity) {
+      if (capacity === this._cap) return this;
+      const next = new _RingHistory(capacity);
+      for (const item of this) next.push(item);
+      return next;
+    }
+    pushAll(items) {
+      for (let i = 0; i < items.length; i++) this.push(items[i]);
+    }
+    _at(index) {
+      const start2 = this._count === this._cap ? this._idx : 0;
+      return this._buf[(start2 + index) % this._cap];
+    }
+    toArray() {
+      return this.writeTo([]);
+    }
+    writeTo(target) {
+      target.length = this._count;
+      for (let i = 0; i < this._count; i++) target[i] = this._at(i);
+      return target;
+    }
+    last() {
+      return this._at(this._count - 1);
+    }
+    first() {
+      return this._at(0);
+    }
+    get length() {
+      return this._count;
+    }
+    get capacity() {
+      return this._cap;
+    }
+    clear() {
+      this._buf.fill(void 0);
+      this._idx = 0;
+      this._count = 0;
+    }
+    *[Symbol.iterator]() {
+      for (let i = 0; i < this._count; i++) yield this._at(i);
+    }
+    forEach(fn) {
+      for (let i = 0; i < this._count; i++) fn(this._at(i), i);
+    }
+    filter(fn) {
+      const result = [];
+      this.forEach((value, i) => {
+        if (fn(value, i)) result.push(value);
+      });
+      return result;
+    }
+    some(fn) {
+      for (let i = 0; i < this._count; i++) if (fn(this._at(i), i)) return true;
+      return false;
+    }
+    every(fn) {
+      for (let i = 0; i < this._count; i++) if (!fn(this._at(i), i)) return false;
+      return true;
+    }
+    reduce(fn, ...args) {
+      if (!args.length && !this._count) throw new TypeError("Reduce of empty RingHistory");
+      let acc = args.length ? args[0] : this.first();
+      for (let i = args.length ? 0 : 1; i < this._count; i++) acc = fn(acc, this._at(i), i);
+      return acc;
+    }
+    find(fn) {
+      for (let i = 0; i < this._count; i++) {
+        const value = this._at(i);
+        if (fn(value, i)) return value;
+      }
+      return void 0;
+    }
+    aggregate(fn, initial) {
+      let acc = initial;
+      for (let i = 0; i < this._count; i++) acc = fn(acc, this._at(i), i);
+      return acc;
+    }
+    slice(start2 = 0, end) {
+      const result = [];
+      const limit = Math.min(this._count, end ?? this._count);
+      for (let i = Math.max(0, start2); i < limit; i++) result.push(this._at(i));
+      return result;
+    }
+  };
+
+  // src/core/primitives.ts
   var APS_LIFECYCLE = Object.freeze({
     CREATED: "created",
     BOOTING: "booting",
@@ -34,7 +213,7 @@
   });
   var APS = {
     name: "APS",
-    version: "1.2.0",
+    version: "1.3.0",
     started: false,
     destroyed: false,
     bootTime: Date.now(),
@@ -58,7 +237,15 @@
     LIFECYCLE_CHANGED: "lifecycle:changed"
   });
   var APSError = class extends Error {
-    constructor(msg, { code = "E_UNKNOWN", severity = "warn", recoverable = true, cause = null } = {}) {
+    code;
+    severity;
+    recoverable;
+    constructor(msg, {
+      code = "E_UNKNOWN",
+      severity = "warn",
+      recoverable = true,
+      cause = null
+    } = {}) {
       super(msg, cause ? { cause } : void 0);
       this.name = "APSError";
       this.code = code;
@@ -158,12 +345,9 @@
     SCHEDULER_JITTER_FACTOR: 0.1
   });
   function deepFreeze(obj) {
-    if (obj === null || typeof obj !== "object") return obj;
+    if (!obj || typeof obj !== "object" || Object.isFrozen(obj)) return obj;
     Object.freeze(obj);
-    for (const key of Object.getOwnPropertyNames(obj)) {
-      const val = obj[key];
-      if (val !== null && typeof val === "object" && !Object.isFrozen(val)) deepFreeze(val);
-    }
+    for (const value of Object.values(obj)) deepFreeze(value);
     return obj;
   }
   function clamp(v, lo, hi) {
@@ -228,17 +412,8 @@
       this.#listeners.delete(fn);
     }
     throwIfCancel() {
-      if (this.cancelled) throw new APSError("Operation cancelled", { code: "E_CANCELLED", recoverable: false });
-    }
-    static timeout(ms) {
-      const token = new _CancellationToken();
-      const id = setTimeout(() => token.cancel(), ms);
-      token.onCancel(() => clearTimeout(id));
-      token.dispose = () => {
-        clearTimeout(id);
-        token.cancel();
-      };
-      return token;
+      if (this.cancelled)
+        throw new APSError("Operation cancelled", { code: "E_CANCELLED", recoverable: false });
     }
     static linked(...tokens) {
       const combined = new _CancellationToken();
@@ -261,10 +436,12 @@
     // Settle the caller on cancellation even when an external promise hangs.
     run(task) {
       return new Promise((resolve, reject) => {
-        const cancelled = () => reject(new APSError("Operation cancelled", {
-          code: "E_CANCELLED",
-          recoverable: false
-        }));
+        const cancelled = () => reject(
+          new APSError("Operation cancelled", {
+            code: "E_CANCELLED",
+            recoverable: false
+          })
+        );
         this.onCancel(cancelled);
         Promise.resolve().then(() => {
           this.throwIfCancel();
@@ -371,153 +548,6 @@
     WORKER_PING_MIN: 500,
     WORKER_PING_MAX: 6e4
   });
-  var LRUCache = class {
-    constructor(maxSize = CONST.LRU_DEFAULT_SIZE) {
-      this._map = /* @__PURE__ */ new Map();
-      this._maxSize = maxSize;
-      this._earliestExpiry = Infinity;
-    }
-    set(key, value, ttl = Infinity) {
-      if (this._map.has(key)) this._map.delete(key);
-      else if (this._map.size >= this._maxSize) this._map.delete(this._map.keys().next().value);
-      const expireAt = ttl === Infinity || !isFinite(ttl) || ttl <= 0 ? Infinity : Clock.wall() + ttl;
-      this._map.set(key, { value, expireAt });
-      if (expireAt < this._earliestExpiry) this._earliestExpiry = expireAt;
-    }
-    _liveEntry(key) {
-      const entry = this._map.get(key);
-      if (entry && entry.expireAt !== Infinity && Clock.wall() > entry.expireAt) {
-        this._map.delete(key);
-        return void 0;
-      }
-      return entry;
-    }
-    get(key) {
-      const entry = this._liveEntry(key);
-      if (!entry) return void 0;
-      this._map.delete(key);
-      this._map.set(key, entry);
-      return entry.value;
-    }
-    has(key) {
-      return this._liveEntry(key) !== void 0;
-    }
-    invalidate(key) {
-      this._map.delete(key);
-    }
-    clear() {
-      this._map.clear();
-      this._earliestExpiry = Infinity;
-    }
-    get size() {
-      return this._map.size;
-    }
-    pruneExpired() {
-      const now = Clock.wall();
-      if (now < this._earliestExpiry) return;
-      let newEarliest = Infinity;
-      for (const [key, entry] of this._map) {
-        if (entry.expireAt !== Infinity && now > entry.expireAt) this._map.delete(key);
-        else if (entry.expireAt < newEarliest) newEarliest = entry.expireAt;
-      }
-      this._earliestExpiry = newEarliest;
-    }
-  };
-  var RingHistory = class _RingHistory {
-    constructor(capacity) {
-      this._cap = Math.max(1, capacity | 0);
-      this._buf = new Array(this._cap);
-      this._idx = 0;
-      this._count = 0;
-    }
-    push(item) {
-      this._buf[this._idx] = item;
-      this._idx = (this._idx + 1) % this._cap;
-      if (this._count < this._cap) this._count++;
-    }
-    resize(capacity) {
-      if (capacity === this._cap) return this;
-      const next = new _RingHistory(capacity);
-      for (const item of this) next.push(item);
-      return next;
-    }
-    pushAll(items) {
-      for (let i = 0; i < items.length; i++) this.push(items[i]);
-    }
-    _at(index) {
-      const start2 = this._count === this._cap ? this._idx : 0;
-      return this._buf[(start2 + index) % this._cap];
-    }
-    toArray() {
-      return this.writeTo([]);
-    }
-    writeTo(target) {
-      target.length = this._count;
-      for (let i = 0; i < this._count; i++) target[i] = this._at(i);
-      return target;
-    }
-    last() {
-      return this._at(this._count - 1);
-    }
-    first() {
-      return this._at(0);
-    }
-    get length() {
-      return this._count;
-    }
-    get capacity() {
-      return this._cap;
-    }
-    clear() {
-      this._buf.fill(void 0);
-      this._idx = 0;
-      this._count = 0;
-    }
-    *[Symbol.iterator]() {
-      for (let i = 0; i < this._count; i++) yield this._at(i);
-    }
-    forEach(fn) {
-      for (let i = 0; i < this._count; i++) fn(this._at(i), i);
-    }
-    filter(fn) {
-      const result = [];
-      this.forEach((value, i) => {
-        if (fn(value, i)) result.push(value);
-      });
-      return result;
-    }
-    some(fn) {
-      for (let i = 0; i < this._count; i++) if (fn(this._at(i), i)) return true;
-      return false;
-    }
-    every(fn) {
-      for (let i = 0; i < this._count; i++) if (!fn(this._at(i), i)) return false;
-      return true;
-    }
-    reduce(fn, ...args) {
-      const hasInitial = args.length > 0;
-      if (!hasInitial && !this._count) throw new TypeError("Reduce of empty RingHistory");
-      let acc = hasInitial ? args[0] : this.first();
-      for (let i = hasInitial ? 0 : 1; i < this._count; i++) acc = fn(acc, this._at(i), i);
-      return acc;
-    }
-    find(fn) {
-      for (let i = 0; i < this._count; i++) {
-        const value = this._at(i);
-        if (fn(value, i)) return value;
-      }
-      return void 0;
-    }
-    aggregate(fn, initial) {
-      return this.reduce(fn, initial);
-    }
-    slice(start2 = 0, end) {
-      const result = [];
-      const limit = Math.min(this._count, end ?? this._count);
-      for (let i = Math.max(0, start2); i < limit; i++) result.push(this._at(i));
-      return result;
-    }
-  };
   var MEDIA_STATE = Object.freeze({
     UNKNOWN: "unknown",
     IDLE: "idle",
@@ -535,7 +565,7 @@
     DESTROYED: "destroyed"
   });
 
-  // src/config.js
+  // src/core/config.ts
   var LIMITS = deepFreeze({
     OVERLAY_AREA_MIN: 0.3,
     OVERLAY_AREA_MAX: 0.95,
@@ -573,11 +603,56 @@
       delay: 300
     },
     watchdog: { enabled: true, interval: 5e3, timeout: 12e3, epsilon: 0.01, stall: 1e4 },
-    scheduler: { foreground: 1e3, background: 3e3, priorityBoost: true, adaptive: true, fps: true, idleMultiplier: 3, highLoadThreshold: 0.85 },
-    scanner: { interval: 3e4, idleInterval: 18e4, shadow: true, iframe: true, chunk: 100, delay: 20, maxNodes: 1e3, throttle: 15e3, gcInterval: 3e4 },
-    intent: { threshold: 0.35, history: 120, timeout: 1500, decay: 5e3, adaptiveWeight: true, adaptLearningRate: 0.05, adaptMinWeight: 0.05, adaptMaxWeight: 0.5, adaptCooldown: 3e4, multiPauseWindow: 3e4, multiPauseCount: 2, minThreshold: 0.2 },
-    shield: { visibility: true, focus: true, rate: true, stopPropagation: "passive", fakeVisibility: true, fakeFocus: true },
-    background: { enabled: true, worker: true, workerPing: 3e3, silentAudio: true, navigatorLock: true, lock: true },
+    scheduler: {
+      foreground: 1e3,
+      background: 3e3,
+      priorityBoost: true,
+      adaptive: true,
+      fps: true,
+      idleMultiplier: 3,
+      highLoadThreshold: 0.85
+    },
+    scanner: {
+      interval: 3e4,
+      idleInterval: 18e4,
+      shadow: true,
+      iframe: true,
+      chunk: 100,
+      delay: 20,
+      maxNodes: 1e3,
+      throttle: 15e3,
+      gcInterval: 3e4
+    },
+    intent: {
+      threshold: 0.35,
+      history: 120,
+      timeout: 1500,
+      decay: 5e3,
+      adaptiveWeight: true,
+      adaptLearningRate: 0.05,
+      adaptMinWeight: 0.05,
+      adaptMaxWeight: 0.5,
+      adaptCooldown: 3e4,
+      multiPauseWindow: 3e4,
+      multiPauseCount: 2,
+      minThreshold: 0.2
+    },
+    shield: {
+      visibility: true,
+      focus: true,
+      rate: true,
+      stopPropagation: "passive",
+      fakeVisibility: true,
+      fakeFocus: true
+    },
+    background: {
+      enabled: true,
+      worker: true,
+      workerPing: 3e3,
+      silentAudio: true,
+      navigatorLock: true,
+      lock: true
+    },
     learning: { enabled: true, storage: "APS23_LEARNING", maxSites: 50, ttlDays: 30, writeDebounce: 500 },
     strategy: { enabled: true, storageKey: "APS23_RULES" },
     mediaSession: true,
@@ -591,68 +666,93 @@
     circuitBreaker: { maxErrors: 50, windowMs: 6e4, cooldownMs: 3e4 },
     telemetry: { enabled: false, bufferSize: 500 },
     filters: { blacklist: [], whitelist: [], maxManaged: 15 },
-    limits: { historyLength: 50, pauseLogLimit: 100, containerCacheTtl: 3e4, visibilityCacheTtl: 500, cacheMaxSize: 300 },
-    timing: { evaluateDelayAdd: 300, evaluateDelayRemove: 50, recoverDelay: 200, recoverDelayBridge: 100, muteRestore: 1e3, paranoidDelete: 5e3, emptiedGrace: 200 },
+    limits: {
+      historyLength: 50,
+      pauseLogLimit: 100,
+      containerCacheTtl: 3e4,
+      visibilityCacheTtl: 500,
+      cacheMaxSize: 300
+    },
+    timing: {
+      evaluateDelayAdd: 300,
+      evaluateDelayRemove: 50,
+      recoverDelay: 200,
+      recoverDelayBridge: 100,
+      muteRestore: 1e3,
+      paranoidDelete: 5e3,
+      emptiedGrace: 200
+    },
     shadow: { maxDepth: 6 },
     health: { interval: 1e4 }
   });
-  var ConfigStore = {
-    _schemaVersion: 1,
-    _overrides: {},
-    _snapshot: DEFAULTS,
-    _dirtyPaths: /* @__PURE__ */ new Set(),
-    _version: 0,
+  var equal = (a, b) => a === b || Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((item, i) => item === b[i]);
+  var SettingsStore = class {
+    _schemaVersion = 1;
+    overrides = /* @__PURE__ */ new Map();
+    snapshot = DEFAULTS;
+    dirty = /* @__PURE__ */ new Set();
+    revision = 0;
     get() {
-      return this._snapshot;
-    },
+      return this.snapshot;
+    }
     get version() {
-      return this._version;
-    },
+      return this.revision;
+    }
     get dirtyPaths() {
-      return [...this._dirtyPaths];
-    },
+      return [...this.dirty];
+    }
+    get overridesForStorage() {
+      return Object.fromEntries(this.overrides);
+    }
     patch(patch) {
-      const next = { ...this._snapshot };
-      for (const [section, values] of Object.entries(patch)) {
-        this._dirtyPaths.add(section);
-        if (typeof DEFAULTS[section] !== "object") {
-          next[section] = this._overrides[section] = values;
-          continue;
+      const updated = {};
+      for (const section of Object.keys(patch)) {
+        const values = patch[section], current = this.snapshot[section];
+        if (isObject(values) && isObject(current)) {
+          const changes = {};
+          for (const [key, value] of Object.entries(values)) {
+            if (equal(Reflect.get(current, key), value)) continue;
+            changes[key] = Array.isArray(value) ? [...value] : value;
+            this.dirty.add(section + "." + key);
+          }
+          if (!Object.keys(changes).length) continue;
+          this.overrides.set(section, Object.assign({}, this.overrides.get(section), changes));
+          Object.assign(updated, { [section]: { ...current, ...changes } });
+        } else {
+          if (values === current) continue;
+          this.overrides.set(section, values);
+          Object.assign(updated, { [section]: values });
         }
-        const changes = {};
-        for (const [key, value] of Object.entries(values)) {
-          changes[key] = Array.isArray(value) ? [...value] : value;
-          this._dirtyPaths.add(section + "." + key);
-        }
-        this._overrides[section] = { ...this._overrides[section], ...changes };
-        next[section] = { ...next[section], ...changes };
+        this.dirty.add(section);
       }
-      this._version++;
-      return this._snapshot = deepFreeze(next);
-    },
+      if (!Object.keys(updated).length) return this.snapshot;
+      this.revision++;
+      return this.snapshot = deepFreeze({ ...this.snapshot, ...updated });
+    }
     resetPath(path) {
-      const [section, key, ...extra] = path.split(".");
-      if (extra.length || !Object.hasOwn(this._overrides, section)) return this.get();
-      let value = DEFAULTS[section];
-      if (key === void 0) {
-        delete this._overrides[section];
-      } else {
-        const overrides = this._overrides[section];
-        if (typeof overrides !== "object" || !Object.hasOwn(overrides, key)) return this.get();
-        delete overrides[key];
-        value = { ...value, ...overrides };
+      const [name, key, ...extra] = path.split(".");
+      const section = name;
+      if (extra.length || !this.overrides.has(section)) return this.snapshot;
+      const changes = this.overrides.get(section);
+      if (key === void 0) this.overrides.delete(section);
+      else {
+        if (!isObject(changes) || !Object.hasOwn(changes, key)) return this.snapshot;
+        delete changes[key];
+        if (!Object.keys(changes).length) this.overrides.delete(section);
       }
-      this._dirtyPaths.add(path);
-      this._version++;
-      return this._snapshot = deepFreeze({ ...this._snapshot, [section]: value });
-    },
+      const value = this.overrides.has(section) ? Object.assign({}, DEFAULTS[section], changes) : DEFAULTS[section];
+      this.dirty.add(path);
+      this.revision++;
+      return this.snapshot = deepFreeze({ ...this.snapshot, [section]: value });
+    }
     reset() {
-      this._overrides = {};
-      this._dirtyPaths.clear();
-      this._version++;
-      return this._snapshot = DEFAULTS;
+      this.overrides.clear();
+      this.dirty.clear();
+      this.revision++;
+      return this.snapshot = DEFAULTS;
     }
   };
+  var ConfigStore = new SettingsStore();
   function getConfig() {
     return ConfigStore.get();
   }
@@ -710,7 +810,14 @@
       const errors = [];
       try {
         const value = this._read(patch, DEFAULTS, "", errors, /* @__PURE__ */ new WeakSet());
-        return { ok: !errors.length, errors, value };
+        if (errors.length) return { ok: false, errors };
+        const patchValue = value;
+        if (patchValue.intent) {
+          const { adaptMinWeight, adaptMaxWeight } = { ...getConfig().intent, ...patchValue.intent };
+          if (adaptMinWeight > adaptMaxWeight)
+            return { ok: false, errors: ["intent: minimum weight exceeds maximum"] };
+        }
+        return { ok: true, errors, value: patchValue };
       } catch {
         return { ok: false, errors: ["Unreadable configuration"] };
       }
@@ -721,12 +828,14 @@
       if (Array.isArray(schema)) {
         if (!Array.isArray(input) || input.length > 1e3) return invalid("expected a bounded list");
         const items = Array.from(input);
-        if (items.some((item) => typeof item !== "string" || item.length >= rule.maxItemLength))
+        if (items.some(
+          (item) => typeof item !== "string" || item.length >= (rule.maxItemLength ?? CONST.CONFIG_ARRAY_STR_MAX_LEN)
+        ))
           return invalid("expected short strings");
         return items;
       }
-      if (typeof schema === "object") {
-        if (!input || Object.prototype.toString.call(input) !== "[object Object]" || seen.has(input))
+      if (isObject(schema)) {
+        if (!isObject(input) || Object.prototype.toString.call(input) !== "[object Object]" || seen.has(input))
           return invalid("expected a configuration object");
         seen.add(input);
         const copy = {};
@@ -747,28 +856,30 @@
           return invalid("number out of range");
         if (rule.integer && !Number.isInteger(input)) return invalid("expected integer");
       }
-      if (typeof input === "string" && (!input.trim() || input.length > CONST.CONFIG_STR_MAX_LEN || rule.enum && !rule.enum.includes(input))) return invalid("unsupported value");
+      if (typeof input === "string" && (!input.trim() || input.length > CONST.CONFIG_STR_MAX_LEN || rule.enum && !rule.enum.includes(input)))
+        return invalid("unsupported value");
       return input;
     }
   };
   var CONFIG_PERSIST_KEY = "APS23_CONFIG";
 
-  // src/runtime.js
+  // src/core/runtime.ts
   var ServiceContainer = {
-    // Modules own their lifetimes. This map exposes the initialized services
-    // to diagnostics and to the error handlers used during startup.
-    _services: /* @__PURE__ */ new Map(),
+    _ports: {},
+    _names: /* @__PURE__ */ new Set(),
     register(name, service) {
-      this._services.set(name, service);
+      this._ports[name] = service;
+      this._names.add(name);
     },
     get(name) {
-      return this._services.get(name);
+      return this._ports[name];
     },
     dispose() {
-      this._services.clear();
+      this._ports = {};
+      this._names.clear();
     },
     get names() {
-      return [...this._services.keys()];
+      return [...this._names];
     }
   };
   function createLogger(prefix) {
@@ -821,6 +932,7 @@
   var PerfState = { fps: 60, cpuLoad: 0, cpu: "normal" };
   var RuntimeState = {
     visible: true,
+    playbackActive: false,
     started: false,
     errors: 0,
     circuitOpen: false,
@@ -869,7 +981,7 @@
       if (!entry.skipped) {
         const result = Utils.safe(init, "start " + name);
         entry.started = result.ok;
-        entry.error = result.error?.message ?? null;
+        entry.error = result.ok ? null : String(result.error);
         if (entry.started) entry.startedAt = Clock.wall();
       }
       if (!entry.started && APS.lifecycle === APS_LIFECYCLE.BOOTING) {
@@ -881,10 +993,17 @@
       return { layers: this._layers.map((layer) => [...layer]), cyclic: [] };
     },
     verifyAll() {
-      return Object.fromEntries([...this._entries].map(([key, entry]) => [key, entry.started ? "ok" : "not-started"]));
+      return Object.fromEntries(
+        [...this._entries].map(([key, entry]) => [key, entry.started ? "ok" : "not-started"])
+      );
     },
     get status() {
-      return Object.fromEntries([...this._entries].map(([key, { depth, deps, dependents, ...entry }]) => [key, { ...entry, deps: [...deps], dependents: [...dependents] }]));
+      return Object.fromEntries(
+        [...this._entries].map(([key, { depth, deps, dependents, ...entry }]) => [
+          key,
+          { ...entry, deps: [...deps], dependents: [...dependents] }
+        ])
+      );
     },
     disposeAll() {
       this._entries.clear();
@@ -895,7 +1014,7 @@
     _errors: new RingHistory(CONST.CB_ERROR_RING_SIZE),
     _beforeOpen: APS_LIFECYCLE.READY,
     _openUntil: 0,
-    _resetTimer: null,
+    _resetTimer: void 0,
     _state: "closed",
     _halfOpenAttempts: 0,
     record() {
@@ -908,17 +1027,14 @@
       const now = Clock.wall();
       const cfg = getConfig().circuitBreaker;
       this._errors.push(now);
-      const recentCount = this._errors.aggregate(
-        (acc, t) => now - t < cfg.windowMs ? acc + 1 : acc,
-        0
-      );
+      const recentCount = this._errors.aggregate((acc, t) => now - t < cfg.windowMs ? acc + 1 : acc, 0);
       if (recentCount >= cfg.maxErrors) {
         this._open();
       }
     },
     _open() {
       const cfg = getConfig().circuitBreaker;
-      if (this._resetTimer !== null) clearTimeout(this._resetTimer);
+      if (this._resetTimer !== void 0) clearTimeout(this._resetTimer);
       RuntimeState.circuitOpen = true;
       this._state = "open";
       this._openUntil = Clock.wall() + cfg.cooldownMs;
@@ -928,7 +1044,7 @@
       const sched = ServiceContainer.get("scheduler");
       if (sched) sched.pause();
       this._resetTimer = setTimeout(() => {
-        this._resetTimer = null;
+        this._resetTimer = void 0;
         this._state = "half-open";
         this._halfOpenAttempts = 0;
         RuntimeState.circuitOpen = false;
@@ -975,7 +1091,7 @@
       RuntimeState.circuitOpen = false;
       if (this._resetTimer) {
         clearTimeout(this._resetTimer);
-        this._resetTimer = null;
+        this._resetTimer = void 0;
       }
       if (wasOpen && !APS.destroyed) {
         ServiceContainer.get("scheduler")?.resume();
@@ -985,8 +1101,21 @@
     }
   };
   var Native = {
-    media: { play: null, pause: null, load: null, _initialized: false },
-    doc: { visibilityStateGetter: null, hiddenGetter: null, hasFocus: null },
+    media: {
+      play() {
+        return Promise.reject(new Error("Media methods not initialized"));
+      },
+      pause() {
+      },
+      load() {
+      },
+      _initialized: false
+    },
+    doc: {
+      visibilityStateGetter: null,
+      hiddenGetter: null,
+      hasFocus: null
+    },
     obj: { defineProperty: Object.defineProperty, getOwnPropertyDescriptor: Object.getOwnPropertyDescriptor },
     safePlay(m) {
       try {
@@ -1014,7 +1143,7 @@
     },
     restoreMute(ins) {
       clearTimeout(ins._muteRestoreTimer);
-      ins._muteRestoreTimer = null;
+      ins._muteRestoreTimer = void 0;
       if (ins.restoreMute === void 0) return;
       try {
         ins.media.muted = ins.restoreMute;
@@ -1029,7 +1158,8 @@
       ins._muteRestoreTimer = setTimeout(() => this.restoreMute(ins), delay);
     },
     async safePlayWithFallback(media, restoreAfter = TIMING.MUTED_RESTORE_DEFAULT, instance = null, token = null) {
-      if (!navigator.onLine) Logger.debug("safePlayWithFallback: navigator.onLine false, attempting anyway");
+      if (!navigator.onLine)
+        Logger.debug("safePlayWithFallback: navigator.onLine false, attempting anyway");
       const play = () => {
         token?.throwIfCancel();
         if (instance?.userPaused || instance?.state === MEDIA_STATE.DESTROYED)
@@ -1039,7 +1169,8 @@
       try {
         await (token ? token.run(play) : play());
       } catch (err) {
-        if (token?.cancelled || err?.code === "E_CANCELLED" || !getConfig().recovery.mutedFallback) throw err;
+        if (token?.cancelled || err instanceof APSError && err.code === "E_CANCELLED" || !getConfig().recovery.mutedFallback)
+          throw err;
         const wasMuted = media.muted;
         if (!wasMuted) {
           try {
@@ -1107,46 +1238,43 @@
       });
     },
     isMedia(el) {
-      if (!el || el.nodeType !== 1) return false;
+      if (!el || typeof el !== "object" || !("nodeType" in el) || el.nodeType !== 1) return false;
       try {
-        if (el instanceof HTMLMediaElement) return true;
         const ctor = el.ownerDocument?.defaultView?.HTMLMediaElement;
-        if (ctor) return el instanceof ctor;
-      } catch (_) {
+        return ctor ? el instanceof ctor : el instanceof HTMLMediaElement;
+      } catch {
+        return false;
       }
-      return typeof el.play === "function" && typeof el.pause === "function" && "currentTime" in el && "paused" in el && "readyState" in el;
     },
-    /** @returns {import('./core.js').SafeResult} */
+    failure(error, label) {
+      if (!(error instanceof APSError && error.code === "E_CANCELLED")) {
+        RuntimeState.errors++;
+        Logger.warn(label || "runtime", error);
+        const monitor = ServiceContainer.get("runtimeMonitor");
+        if (monitor) monitor.stats.errors++;
+        CircuitBreaker.record();
+      }
+      return { ok: false, error };
+    },
     safe(fn, label) {
       try {
         return { ok: true, value: fn() };
-      } catch (e) {
-        RuntimeState.errors++;
-        Logger.warn(label || "safe", e);
-        const rm = ServiceContainer.get("runtimeMonitor");
-        if (rm?.stats) rm.stats.errors++;
-        CircuitBreaker.record();
-        return { ok: false, value: void 0, error: e };
+      } catch (error) {
+        return this.failure(error, label);
       }
     },
     async safeAsync(fn, label) {
       try {
         return { ok: true, value: await fn() };
-      } catch (e) {
-        if (e?.code === "E_CANCELLED") return { ok: false, value: void 0, error: e };
-        RuntimeState.errors++;
-        Logger.warn(label || "safeAsync", e);
-        const rm = ServiceContainer.get("runtimeMonitor");
-        if (rm?.stats) rm.stats.errors++;
-        CircuitBreaker.record();
-        return { ok: false, value: void 0, error: e };
+      } catch (error) {
+        return this.failure(error, label);
       }
     },
     safeSilent(fn) {
       try {
         return { ok: true, value: fn() };
-      } catch (_) {
-        return { ok: false, value: void 0 };
+      } catch (error) {
+        return { ok: false, error };
       }
     },
     visible() {
@@ -1172,7 +1300,15 @@
     }
   };
 
-  // src/adapters.js
+  // src/platform/builtins.ts
+  var libraries = [
+    ["VideoJS", "videojs", 90],
+    ["JWPlayer", "jwplayer", 90],
+    ["Plyr", "Plyr", 85, ".plyr"],
+    ["HLS.js", "Hls", 70],
+    ["Shaka", "shaka", 80],
+    ["DASH.js", "dashjs", 70]
+  ];
   var PLUGIN_BEHAVIORS = {
     hidePauseOverlay(selector) {
       const o = document.querySelector(selector);
@@ -1182,260 +1318,166 @@
       document.querySelector(selector)?.click();
     }
   };
-  var SitePluginRegistry = {
-    _plugins: [],
-    _active: null,
-    _cache: /* @__PURE__ */ new WeakMap(),
-    _storageKey: null,
-    _pluginsDirty: true,
-    _custom: null,
-    _builtins: [
-      {
-        name: "YouTube",
-        version: 3,
-        hosts: ["youtube.com", "youtu.be", "youtube-nocookie.com"],
-        config: { interval: 2e3, retry: 5, protectRate: true },
-        detect() {
-          let s = 0;
-          if (window.yt) s += 50;
-          if (document.querySelector(".ytp-player-content,#movie_player")) s += 50;
-          return s;
-        },
-        onPause(ins, cause) {
-          return cause === "ad" ? "allow" : "veto";
-        },
-        onResume() {
+  var builtins = [
+    {
+      name: "YouTube",
+      version: 3,
+      hosts: ["youtube.com", "youtu.be", "youtube-nocookie.com"],
+      config: { interval: 2e3, retry: 5, protectRate: true },
+      detect() {
+        let s = 0;
+        if (window.yt) s += 50;
+        if (document.querySelector(".ytp-player-content,#movie_player")) s += 50;
+        return s;
+      },
+      onPause(ins, cause) {
+        return cause === "ad" ? "allow" : "veto";
+      },
+      onResume() {
+        PLUGIN_BEHAVIORS.hidePauseOverlay(".ytp-pause-overlay");
+      },
+      recover(ins) {
+        Utils.safe(() => {
+          if (ins.media.playbackRate === 0) ins.media.playbackRate = 1;
           PLUGIN_BEHAVIORS.hidePauseOverlay(".ytp-pause-overlay");
-        },
-        recover(ins) {
-          Utils.safe(() => {
-            if (ins.media.playbackRate === 0) ins.media.playbackRate = 1;
-            PLUGIN_BEHAVIORS.hidePauseOverlay(".ytp-pause-overlay");
-          }, "yt-recover");
-          return Native.media.play.call(ins.media);
-        }
+        }, "yt-recover");
+        return Native.safePlay(ins.media);
+      }
+    },
+    {
+      name: "Bilibili",
+      version: 2,
+      hosts: ["bilibili.com", "b23.tv"],
+      config: { interval: 2500, retry: 3, protectRate: true },
+      detect() {
+        let s = 0;
+        if (document.querySelector(".bpx-player-container")) s += 80;
+        if (window.player) s += 20;
+        return s;
       },
-      {
-        name: "Bilibili",
-        version: 2,
-        hosts: ["bilibili.com", "b23.tv"],
-        config: { interval: 2500, retry: 3, protectRate: true },
-        detect() {
-          let s = 0;
-          if (document.querySelector(".bpx-player-container")) s += 80;
-          if (window.player) s += 20;
-          return s;
-        },
-        recover(ins) {
-          Utils.safe(() => {
-            PLUGIN_BEHAVIORS.clickSelector(".bilibili-player-dialog button");
-          }, "bili-recover");
-          return Native.media.play.call(ins.media);
-        }
+      recover(ins) {
+        Utils.safe(() => {
+          PLUGIN_BEHAVIORS.clickSelector(".bilibili-player-dialog button");
+        }, "bili-recover");
+        return Native.safePlay(ins.media);
+      }
+    },
+    {
+      name: "Netflix",
+      version: 2,
+      hosts: ["netflix.com"],
+      config: { interval: 5e3, retry: 2, protectRate: false },
+      detect() {
+        return document.querySelector('[data-uia="video-container"]') ? 100 : 0;
       },
-      {
-        name: "Netflix",
-        version: 2,
-        hosts: ["netflix.com"],
-        config: { interval: 5e3, retry: 2, protectRate: false },
-        detect() {
-          return document.querySelector('[data-uia="video-container"]') ? 100 : 0;
-        },
-        onPause(ins, cause) {
-          return cause === "idle_timer" ? "recover" : "veto";
-        },
-        recover(ins) {
-          Utils.safe(() => {
-            PLUGIN_BEHAVIORS.clickSelector('[data-uia="play-button"]');
-          }, "nfx-recover");
-          return Native.media.play.call(ins.media);
-        }
+      onPause(ins, cause) {
+        return cause === "idle_timer" ? "recover" : "veto";
       },
-      {
-        name: "Twitch",
-        version: 1,
-        hosts: ["twitch.tv"],
-        config: { interval: 2e3, retry: 3, protectRate: true },
-        detect() {
-          return document.querySelector('[data-a-target="player"]') ? 100 : 0;
-        },
-        recover(ins) {
-          Utils.safe(() => {
-            PLUGIN_BEHAVIORS.clickSelector('[data-a-target="player-play-pause-button"]');
-          }, "tw-recover");
-          return Native.media.play.call(ins.media);
-        }
+      recover(ins) {
+        Utils.safe(() => {
+          PLUGIN_BEHAVIORS.clickSelector('[data-uia="play-button"]');
+        }, "nfx-recover");
+        return Native.safePlay(ins.media);
+      }
+    },
+    {
+      name: "Twitch",
+      version: 1,
+      hosts: ["twitch.tv"],
+      config: { interval: 2e3, retry: 3, protectRate: true },
+      detect() {
+        return document.querySelector('[data-a-target="player"]') ? 100 : 0;
       },
-      {
-        name: "Coursera",
-        version: 1,
-        hosts: ["coursera.org"],
-        config: { interval: 3e3, retry: 3, protectRate: true },
-        detect() {
-          return document.querySelector('[data-testid="still-watching-modal"]') ? 100 : 50;
-        },
-        onPause(ins, cause) {
-          return cause === "idle_timer" ? "recover" : "veto";
-        },
-        recover(ins) {
-          Utils.safe(() => {
-            const d = document.querySelector('[data-testid="still-watching-modal"]');
-            if (d) d.querySelector("button")?.click();
-          }, "csr-recover");
-          return Native.media.play.call(ins.media);
-        }
+      recover(ins) {
+        Utils.safe(() => {
+          PLUGIN_BEHAVIORS.clickSelector('[data-a-target="player-play-pause-button"]');
+        }, "tw-recover");
+        return Native.safePlay(ins.media);
+      }
+    },
+    {
+      name: "Coursera",
+      version: 1,
+      hosts: ["coursera.org"],
+      config: { interval: 3e3, retry: 3, protectRate: true },
+      detect() {
+        return document.querySelector('[data-testid="still-watching-modal"]') ? 100 : 50;
       },
-      ...[
-        ["VideoJS", "videojs", 90],
-        ["JWPlayer", "jwplayer", 90],
-        ["Plyr", "Plyr", 85, ".plyr"],
-        ["HLS.js", "Hls", 70],
-        ["Shaka", "shaka", 80],
-        ["DASH.js", "dashjs", 70]
-      ].map(([name, global, score, selector]) => ({
-        name,
-        version: 1,
-        match: ".",
-        detect: () => window[global] || selector && document.querySelector(selector) ? score : 0,
-        recover: (ins) => Native.safePlay(ins.media)
-      })),
-      { name: "Default", version: 1, match: ".", config: { protectRate: true }, detect() {
+      onPause(ins, cause) {
+        return cause === "idle_timer" ? "recover" : "veto";
+      },
+      recover(ins) {
+        Utils.safe(() => {
+          const d = document.querySelector('[data-testid="still-watching-modal"]');
+          if (d) d.querySelector("button")?.click();
+        }, "csr-recover");
+        return Native.safePlay(ins.media);
+      }
+    },
+    ...libraries.map(([name, global, score, selector]) => ({
+      name,
+      version: 1,
+      match: ".",
+      detect: () => Reflect.get(window, global) || selector && document.querySelector(selector) ? score : 0,
+      recover: (ins) => Native.safePlay(ins.media)
+    })),
+    {
+      name: "Default",
+      version: 1,
+      match: ".",
+      config: { protectRate: true },
+      detect() {
         return 1;
-      }, recover(ins) {
-        return Native.media.play.call(ins.media);
-      } }
-    ],
-    _loadCustom() {
-      try {
-        const parsed = JSON.parse(localStorage.getItem(this._storageKey));
-        const rules = Array.isArray(parsed) ? parsed : parsed?.rules;
-        if (Array.isArray(rules)) return rules.filter((rule) => PluginHotReload._validateRuleShape(rule));
-      } catch (error) {
-        Logger.trace("Rules unavailable", error);
-      }
-      return [];
-    },
-    _buildPlugins() {
-      const { storageKey } = getConfig().strategy;
-      if (storageKey !== this._storageKey) {
-        this._storageKey = storageKey;
-        this._custom = null;
-        this.invalidate();
-      }
-      if (!this._pluginsDirty) return;
-      const map = /* @__PURE__ */ new Map();
-      for (const p of this._builtins) map.set(p.name, p);
-      if (!this._custom) this._custom = new Map(this._loadCustom().map((rule) => [rule.name, rule]));
-      for (const p of this._custom.values()) {
-        const ex = map.get(p.name);
-        if (!ex || (p.version || 0) >= (ex.version || 0)) map.set(p.name, p);
-      }
-      this._plugins = [...map.values()];
-      this._pluginsDirty = false;
-    },
-    invalidate() {
-      this._pluginsDirty = true;
-      this._cache = /* @__PURE__ */ new WeakMap();
-    },
-    forget(media) {
-      this._cache.delete(media);
-    },
-    detect() {
-      this._buildPlugins();
-      const host = location.hostname.toLowerCase();
-      const target = host + location.pathname;
-      const previous = this._active;
-      this._active = getConfig().strategy.enabled && this._plugins.find((plugin) => plugin.hosts ? plugin.hosts.some((domain) => host === domain || host.endsWith("." + domain)) : this._custom.get(plugin.name) === plugin && SafeRegex.test(plugin.match, target));
-      if (!this._active) this._active = this._builtins.at(-1);
-      if (this._active !== previous) this._cache = /* @__PURE__ */ new WeakMap();
-      this._location = target;
-    },
-    get config() {
-      if (!this._active || this._location && this._location !== location.hostname + location.pathname) this.detect();
-      return this._active.config || {};
-    },
-    get activeName() {
-      return this._active?.name || "unknown";
-    },
-    detectAdapter(ins) {
-      if (this._location !== location.hostname + location.pathname) this.detect();
-      if (!getConfig().strategy.enabled) return this._builtins.at(-1);
-      const cached = this._cache.get(ins.media);
-      if (cached) return cached;
-      let best = this._active;
-      let bestScore = this._custom?.get(best?.name) === best ? Infinity : best.hosts ? 1 : -1;
-      for (const plugin of this._plugins) {
-        try {
-          if (plugin.match !== "." && plugin !== this._active) continue;
-          if (typeof plugin.detect !== "function") continue;
-          const s = plugin.detect();
-          if (s > bestScore && s > 0) {
-            bestScore = s;
-            best = plugin;
-          }
-        } catch (e) {
-          Logger.trace("detectAdapter", e);
-        }
-      }
-      this._cache.set(ins.media, best);
-      Utils.safe(() => best.init?.(ins), "plugin-init:" + best.name);
-      Logger.log("adapter →", best.name);
-      return best;
-    },
-    recover(ins) {
-      const adapter = this.detectAdapter(ins);
-      return Utils.safe(() => adapter.recover?.(ins), "plugin-recover:" + adapter.name);
-    }
-  };
-  var PluginLifecycle = {
-    notifyPause(ins, cause) {
-      const adapter = SitePluginRegistry.detectAdapter(ins);
-      if (typeof adapter.onPause === "function") {
-        try {
-          return adapter.onPause(ins, cause);
-        } catch (e) {
-          Logger.trace("onPause", e);
-          return "veto";
-        }
-      }
-      return "veto";
-    },
-    notifyResume(ins) {
-      const adapter = SitePluginRegistry.detectAdapter(ins);
-      Utils.safe(() => adapter.onResume?.(ins), "plugin-resume:" + adapter.name);
-    },
-    disposeAll() {
-      for (const p of SitePluginRegistry._plugins) {
-        Utils.safe(() => p.dispose?.(), "plugin-dispose:" + p.name);
+      },
+      recover(ins) {
+        return Native.safePlay(ins.media);
       }
     }
-  };
-  var PlayerDOMUtils = {
-    getContainer(media) {
-      if (!media) return null;
-      try {
-        let el = media.parentElement;
-        for (let i = 0; i < LIMITS.PLAYER_CLASS_DEPTH && el; i++) {
-          const cls = (el.className || "").toString().toLowerCase();
-          const id = (el.id || "").toLowerCase();
-          if (cls.match(/player|video-wrap|player-container|video-player/) || id.match(/player|video/)) return el;
-          el = el.parentElement;
-        }
-      } catch (e) {
-        Logger.trace("getContainer", e);
-      }
-      return null;
+  ];
+
+  // src/core/scope.ts
+  var PageScope = {
+    controller: new AbortController(),
+    timers: /* @__PURE__ */ new Map(),
+    get signal() {
+      return this.controller.signal;
     },
-    hasCustomControls(media) {
-      const container = this.getContainer(media);
-      if (!container) return false;
-      try {
-        return !!container.querySelector('[class*="control"],[class*="toolbar"],[data-control]');
-      } catch (_) {
-        return false;
-      }
+    listen(target, type, fn) {
+      target.addEventListener(type, fn, { capture: true, signal: this.signal });
+    },
+    defer(key, fn, delay) {
+      if (this.signal.aborted) return;
+      clearTimeout(this.timers.get(key));
+      this.timers.set(
+        key,
+        setTimeout(() => {
+          this.timers.delete(key);
+          if (!this.signal.aborted) fn();
+        }, delay)
+      );
+    },
+    close() {
+      this.controller.abort();
+      for (const id of this.timers.values()) clearTimeout(id);
+      this.timers.clear();
     }
   };
+  function patchProperty(target, key, descriptor) {
+    const original = Object.getOwnPropertyDescriptor(target, key);
+    Object.defineProperty(target, key, {
+      configurable: true,
+      enumerable: original?.enumerable ?? false,
+      ...descriptor
+    });
+    return () => {
+      const current = Object.getOwnPropertyDescriptor(target, key);
+      if (!current || current.value !== descriptor.value || current.get !== descriptor.get) return;
+      if (original) Object.defineProperty(target, key, original);
+      else Reflect.deleteProperty(target, key);
+    };
+  }
+
+  // src/platform/rules.ts
   var _RULE_DANGEROUS_PATTERNS = [
     /eval\s*\(/,
     /new\s+Function/,
@@ -1458,146 +1500,284 @@
     /self\s*\[/,
     /\(\s*0\s*,\s*(?:eval|Function)/
   ];
-  var PluginHotReload = {
-    _SCHEMA_VERSION: 2,
-    _ALLOWED_KEYS: /* @__PURE__ */ new Set(["name", "match", "version", "config", "detect", "recover", "onPause", "onResume", "init", "dispose"]),
-    _FN_KEYS: ["detect", "recover", "onPause", "onResume", "init", "dispose"],
-    upsert(rule, options) {
-      return this._apply([rule], options);
-    },
-    _apply(input, { dryRun = false, persist = false } = {}) {
-      if (!input.length || input.length > 256) return { ok: false, reason: "invalid batch size" };
-      const rules = [];
-      for (const original of input) {
-        const rule = { ...original };
-        if (rule.config && typeof rule.config === "object" && !Array.isArray(rule.config))
-          rule.config = { ...rule.config };
-        if (!this._validateRuleShape(rule)) return { ok: false, reason: "invalid rule", index: rules.length };
-        rules.push(rule);
+  var hooks = ["detect", "recover", "init", "dispose", "onPause", "onResume"];
+  var allowed = /* @__PURE__ */ new Set(["name", "match", "version", "config", ...hooks]);
+  function parseRule(input, local = false) {
+    if (!isObject(input)) return null;
+    const raw = { ...input };
+    const { name, match, version } = raw;
+    if (typeof name !== "string" || !name.trim() || name.length > THRESHOLDS.RULE_NAME_MAX || typeof match !== "string" || !SafeRegex.create(match) || Object.keys(raw).some((k) => !allowed.has(k)))
+      return null;
+    if (version !== void 0 && (typeof version !== "number" || !Number.isSafeInteger(version) || version < 0))
+      return null;
+    if (raw.config !== void 0) {
+      if (!isObject(raw.config)) return null;
+      const config = { ...raw.config };
+      const { interval, retry, protectRate } = config;
+      if (Object.keys(config).some((k) => !["interval", "retry", "protectRate"].includes(k))) return null;
+      if (interval !== void 0 && (typeof interval !== "number" || !Number.isFinite(interval) || interval < 500 || interval > 6e4))
+        return null;
+      if (retry !== void 0 && (typeof retry !== "number" || !Number.isInteger(retry) || retry < 1 || retry > 20))
+        return null;
+      if (protectRate !== void 0 && typeof protectRate !== "boolean") return null;
+      raw.config = Object.freeze(config);
+    }
+    for (const key of hooks) {
+      const fn = raw[key];
+      if (fn === void 0) continue;
+      if (!local || typeof fn !== "function") return null;
+      const body = Function.prototype.toString.call(fn);
+      if (body.includes("[native code]") || body.length > THRESHOLDS.RULE_FN_BODY_MAX || _RULE_DANGEROUS_PATTERNS.some((pattern) => pattern.test(body)))
+        return null;
+    }
+    const text = JSON.stringify(raw);
+    if (text.length > THRESHOLDS.RULE_MAX_LENGTH || _RULE_DANGEROUS_PATTERNS.some((pattern) => pattern.test(text)))
+      return null;
+    return Object.freeze({ ...raw, name, match });
+  }
+  async function download(url, expectedHash) {
+    if (url.protocol !== "https:" || !LIMITS.TRUSTED_RULE_DOMAINS.some(
+      (host) => host === url.hostname || url.hostname.endsWith("." + host)
+    ))
+      throw new Error("Unsupported rule source");
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    PageScope.signal.addEventListener("abort", cancel, { once: true });
+    const timer = setTimeout(cancel, CONST.RULE_FETCH_TIMEOUT_MS);
+    try {
+      const response = await fetch(url, {
+        signal: controller.signal,
+        credentials: "omit",
+        redirect: "error"
+      });
+      if (!response.ok) throw new Error("Rule download failed");
+      const text = await response.text();
+      if (expectedHash) {
+        const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+        const hex = Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, "0")).join("");
+        if (hex !== expectedHash.toLowerCase()) throw new Error("Hash mismatch");
       }
-      if (dryRun) return { ok: true, reason: "dry-run passed", count: rules.length };
-      SitePluginRegistry._buildPlugins();
-      const next = new Map(SitePluginRegistry._custom);
-      for (const rule of rules) next.set(rule.name, rule);
-      if (persist && !this._write(next)) return { ok: false, reason: "storage unavailable" };
-      SitePluginRegistry._custom = next;
-      SitePluginRegistry.invalidate();
-      SitePluginRegistry.detect();
-      return { ok: true, count: rules.length };
-    },
-    _validateRuleShape(rule) {
-      if (!rule || typeof rule !== "object") return false;
-      if (typeof rule.name !== "string" || !rule.name.trim() || rule.name.length > THRESHOLDS.RULE_NAME_MAX) return false;
-      if (typeof rule.match !== "string" || !SafeRegex.create(rule.match) || rule.match.length > THRESHOLDS.RULE_MATCH_MAX) return false;
-      for (const key of Object.keys(rule)) {
-        if (!this._ALLOWED_KEYS.has(key)) return false;
-      }
-      if (rule.config !== void 0) {
-        if (!rule.config || typeof rule.config !== "object" || Array.isArray(rule.config)) return false;
-        if (Object.keys(rule.config).some((key) => !["interval", "retry", "protectRate"].includes(key))) return false;
-        if (rule.config.protectRate !== void 0 && typeof rule.config.protectRate !== "boolean") return false;
-        if (rule.config.interval !== void 0 && (!Number.isFinite(rule.config.interval) || rule.config.interval < 500 || rule.config.interval > 6e4)) return false;
-        if (rule.config.retry !== void 0 && (!Number.isInteger(rule.config.retry) || rule.config.retry < 1 || rule.config.retry > 20)) return false;
-      }
-      for (const key of this._FN_KEYS) {
-        if (rule[key] !== void 0 && typeof rule[key] !== "function") return false;
-        if (typeof rule[key] === "function") {
-          let body;
-          try {
-            body = Function.prototype.toString.call(rule[key]);
-          } catch (_) {
-            Logger.warn("Cannot inspect fn body:", key);
-            return false;
+      return text;
+    } finally {
+      clearTimeout(timer);
+      PageScope.signal.removeEventListener("abort", cancel);
+    }
+  }
+  var RuleBook = class {
+    constructor(changed, names) {
+      this.changed = changed;
+      this.names = names;
+    }
+    changed;
+    names;
+    storageKey = "";
+    entries = /* @__PURE__ */ new Map();
+    load() {
+      const key = getConfig().strategy.storageKey;
+      if (key === this.storageKey) return;
+      this.storageKey = key;
+      this.entries.clear();
+      try {
+        const data = JSON.parse(localStorage.getItem(key) ?? "[]");
+        const list = isObject(data) ? data.rules : data;
+        if (Array.isArray(list))
+          for (const item of list) {
+            const rule = parseRule(item);
+            if (rule) this.entries.set(rule.name, rule);
           }
-          if (body.includes("[native code]")) return false;
-          if (body.length > THRESHOLDS.RULE_FN_BODY_MAX) return false;
-          for (const pattern of _RULE_DANGEROUS_PATTERNS) {
-            if (pattern.test(body)) return false;
-          }
-        }
+      } catch {
       }
-      const src = JSON.stringify(rule);
-      for (const pattern of _RULE_DANGEROUS_PATTERNS) {
-        if (pattern.test(src)) return false;
-      }
-      if (src.length > THRESHOLDS.RULE_MAX_LENGTH) return false;
-      return true;
-    },
-    remove(name) {
-      SitePluginRegistry._buildPlugins();
-      SitePluginRegistry._custom.delete(name);
-      SitePluginRegistry.invalidate();
-      SitePluginRegistry.detect();
-    },
-    list() {
-      return SitePluginRegistry._plugins.map((r) => r.name);
-    },
-    persist() {
-      SitePluginRegistry._buildPlugins();
-      return this._write(SitePluginRegistry._custom);
-    },
-    _write(custom) {
+    }
+    values() {
+      this.load();
+      return this.entries.values();
+    }
+    has(name) {
+      return this.entries.has(name);
+    }
+    save(entries) {
       try {
         localStorage.setItem(
-          getConfig().strategy.storageKey,
-          JSON.stringify({ _schemaVersion: this._SCHEMA_VERSION, rules: [...custom.values()] })
+          this.storageKey,
+          JSON.stringify({ _schemaVersion: 2, rules: [...entries.values()] })
         );
         return true;
       } catch {
         return false;
       }
-    },
-    async import(source, { expectedHash = null, dryRun = false } = {}) {
-      let rules;
-      try {
-        if (source.startsWith("http://") || source.startsWith("https://")) {
-          const url = new URL(source);
-          if (url.protocol !== "https:") return { ok: false, reason: "HTTPS required" };
-          const trusted = LIMITS.TRUSTED_RULE_DOMAINS.some(
-            (d) => url.hostname === d || url.hostname.endsWith("." + d)
-          );
-          if (!trusted) return { ok: false, reason: "untrusted source" };
-          const ac = new AbortController();
-          const tid = setTimeout(() => ac.abort(), CONST.RULE_FETCH_TIMEOUT_MS);
-          let text;
-          try {
-            const res = await fetch(source, { signal: ac.signal, redirect: "error", credentials: "omit" });
-            if (!res.ok) throw new Error("HTTP " + res.status);
-            text = await res.text();
-          } finally {
-            clearTimeout(tid);
-          }
-          if (expectedHash) {
-            try {
-              const data = new TextEncoder().encode(text);
-              const hashBuf = await crypto.subtle.digest("SHA-256", data);
-              const hex = [...new Uint8Array(hashBuf)].map((b) => b.toString(16).padStart(2, "0")).join("");
-              if (hex !== expectedHash.toLowerCase()) {
-                return { ok: false, reason: "hash mismatch" };
-              }
-            } catch {
-              return { ok: false, reason: "hash unavailable" };
-            }
-          }
-          rules = JSON.parse(text);
-        } else {
-          rules = JSON.parse(source);
-        }
-      } catch {
-        return { ok: false, reason: "invalid or unavailable rule data" };
+    }
+    apply(input, options, local) {
+      if (APS.destroyed || input.length === 0 || input.length > 256)
+        return { ok: false, reason: "Invalid batch or inactive runtime" };
+      this.load();
+      const next = new Map(this.entries);
+      for (const [index, entry] of input.entries()) {
+        const rule = parseRule(entry, local);
+        if (!rule) return { ok: false, reason: "Invalid rule", index };
+        next.set(rule.name, rule);
       }
-      if (rules && rules._schemaVersion && Array.isArray(rules.rules)) rules = rules.rules;
-      if (!Array.isArray(rules)) rules = [rules];
-      return this._apply(rules, { dryRun, persist: true });
+      if (!options.dryRun) {
+        if (!local && !this.save(next)) return { ok: false, reason: "Storage unavailable" };
+        this.entries = next;
+        this.changed();
+      }
+      return { ok: true, count: input.length };
+    }
+    // Only these operations are exposed to the page. Hook functions can be
+    // registered in memory, never read from JSON or origin storage.
+    api = Object.freeze({
+      list: () => this.names(),
+      persist: () => {
+        this.load();
+        return this.save(this.entries);
+      },
+      remove: (name) => {
+        this.load();
+        if (this.entries.delete(name)) this.changed();
+      },
+      upsert: (rule, options = {}) => this.apply([rule], options, true),
+      import: async (source, options = {}) => {
+        const key = getConfig().strategy.storageKey;
+        try {
+          const text = /^https?:/i.test(source) ? await download(new URL(source), options.expectedHash) : source;
+          if (key !== getConfig().strategy.storageKey)
+            return { ok: false, reason: "Rule store changed" };
+          const data = JSON.parse(text);
+          const list = isObject(data) && Array.isArray(data.rules) ? data.rules : data;
+          return this.apply(Array.isArray(list) ? list : [list], options, false);
+        } catch (error) {
+          return { ok: false, reason: error instanceof Error ? error.message : "Invalid rule data" };
+        }
+      }
+    });
+  };
+
+  // src/platform/adapters.ts
+  var fallback = builtins[builtins.length - 1];
+  var AdapterRegistry = class {
+    cache = /* @__PURE__ */ new WeakMap();
+    locationKey = "";
+    active = fallback;
+    plugins = [];
+    rules = new RuleBook(
+      () => this.detect(),
+      () => this.plugins.map((p) => p.name)
+    );
+    detect() {
+      const host = location.hostname.toLowerCase();
+      this.locationKey = host + location.pathname;
+      const registry = new Map(builtins.map((plugin) => [plugin.name, plugin]));
+      for (const rule of this.rules.values()) {
+        const previous = registry.get(rule.name);
+        if (!previous || (rule.version ?? 0) >= (previous.version ?? 0)) registry.set(rule.name, rule);
+      }
+      this.plugins = [...registry.values()];
+      this.active = getConfig().strategy.enabled ? this.plugins.find(
+        (plugin) => plugin.hosts ? plugin.hosts.some((domain) => host === domain || host.endsWith("." + domain)) : !!plugin.match && this.rules.has(plugin.name) && SafeRegex.test(plugin.match, this.locationKey)
+      ) ?? fallback : fallback;
+      this.cache = /* @__PURE__ */ new WeakMap();
+    }
+    sync() {
+      if (this.locationKey !== location.hostname + location.pathname) this.detect();
+    }
+    get config() {
+      this.sync();
+      return this.active.config ?? {};
+    }
+    get activeName() {
+      this.sync();
+      return this.active.name;
+    }
+    forget(media) {
+      this.cache.delete(media);
+    }
+    detectAdapter(ins) {
+      this.sync();
+      if (!getConfig().strategy.enabled) return fallback;
+      const cached = this.cache.get(ins.media);
+      if (cached) return cached;
+      let best = this.active;
+      let score = !best.hosts && this.rules.has(best.name) && best !== fallback ? Infinity : best.hosts ? 1 : 0;
+      for (const plugin of this.plugins) {
+        if (plugin !== this.active && (plugin.hosts || this.rules.has(plugin.name))) continue;
+        if (!plugin.detect) continue;
+        const candidate = Utils.safeSilent(() => plugin.detect?.()).value ?? 0;
+        if (candidate > score) {
+          best = plugin;
+          score = candidate;
+        }
+      }
+      this.cache.set(ins.media, best);
+      if (best.init) Utils.safe(() => best.init?.(ins), "init " + best.name);
+      return best;
+    }
+    recover(ins) {
+      const adapter = this.detectAdapter(ins);
+      return Utils.safe(() => adapter.recover?.(ins), "recover " + adapter.name);
+    }
+    dispose() {
+      for (const plugin of this.plugins)
+        if (plugin.dispose) Utils.safe(plugin.dispose.bind(plugin), "dispose " + plugin.name);
+      this.cache = /* @__PURE__ */ new WeakMap();
+    }
+  };
+  var SitePluginRegistry = new AdapterRegistry();
+  var PluginHotReload = SitePluginRegistry.rules.api;
+  var PluginLifecycle = {
+    notifyPause(ins, cause) {
+      const adapter = SitePluginRegistry.detectAdapter(ins);
+      if (typeof adapter.onPause === "function") {
+        try {
+          return adapter.onPause(ins, cause);
+        } catch (e) {
+          Logger.trace("onPause", e);
+          return "veto";
+        }
+      }
+      return "veto";
+    },
+    notifyResume(ins) {
+      const adapter = SitePluginRegistry.detectAdapter(ins);
+      Utils.safe(() => adapter.onResume?.(ins), "plugin-resume:" + adapter.name);
+    },
+    disposeAll() {
+      SitePluginRegistry.dispose();
+    }
+  };
+  var PlayerDOMUtils = {
+    getContainer(media) {
+      if (!media) return null;
+      try {
+        let el = media.parentElement;
+        for (let i = 0; i < LIMITS.PLAYER_CLASS_DEPTH && el; i++) {
+          const cls = (el.className || "").toString().toLowerCase();
+          const id = (el.id || "").toLowerCase();
+          if (cls.match(/player|video-wrap|player-container|video-player/) || id.match(/player|video/))
+            return el;
+          el = el.parentElement;
+        }
+      } catch (e) {
+        Logger.trace("getContainer", e);
+      }
+      return null;
+    },
+    hasCustomControls(media) {
+      const container = this.getContainer(media);
+      if (!container) return false;
+      try {
+        return !!container.querySelector('[class*="control"],[class*="toolbar"],[data-control]');
+      } catch (_) {
+        return false;
+      }
     }
   };
 
-  // src/telemetry.js
+  // src/core/telemetry.ts
   function freshMetrics() {
     return {
       schedulerTickMs: 0,
       recoveryAvgMs: 0,
-      _recoveryTimes: null,
+      _recoveryTimes: new RingHistory(LIMITS.TELEMETRY_RECOVERY_SAMPLES),
       _recoverySum: 0,
       scanCount: 0,
       lastScanDuration: 0,
@@ -1611,11 +1791,6 @@
       return getConfig().telemetry.enabled;
     },
     perfMetrics: freshMetrics(),
-    _getRecoveryTimes() {
-      if (!this.perfMetrics._recoveryTimes)
-        this.perfMetrics._recoveryTimes = new RingHistory(LIMITS.TELEMETRY_RECOVERY_SAMPLES);
-      return this.perfMetrics._recoveryTimes;
-    },
     resize() {
       this.buffer = this.buffer.resize(getConfig().telemetry.bufferSize);
     },
@@ -1626,7 +1801,7 @@
     },
     recordRecoveryTime(ms) {
       if (!isFinite(ms) || ms < 0) return;
-      const ring = this._getRecoveryTimes();
+      const ring = this.perfMetrics._recoveryTimes;
       if (ring.length === ring.capacity) this.perfMetrics._recoverySum -= ring.first();
       ring.push(ms);
       this.perfMetrics._recoverySum += ms;
@@ -1664,7 +1839,10 @@
           return s.includes(",") || s.includes('"') || s.includes("\n") || s.includes("\r") ? '"' + s.replace(/"/g, '""') + '"' : s;
         };
         const keys = [...new Set(entries.flatMap(Object.keys))];
-        return [keys.map(csvEscape).join(","), ...entries.map((entry) => keys.map((key) => csvEscape(entry[key])).join(","))].join("\n");
+        return [
+          keys.map(csvEscape).join(","),
+          ...entries.map((entry) => keys.map((key) => csvEscape(entry[key])).join(","))
+        ].join("\n");
       }
       return data;
     },
@@ -1674,7 +1852,7 @@
     }
   };
 
-  // src/events.js
+  // src/core/events.ts
   var Assert = {
     _enabled: false,
     enable() {
@@ -1696,44 +1874,45 @@
       }
     }
   };
-  var EventBus = {
-    _listeners: /* @__PURE__ */ new Map(),
-    _queue: [],
+  var SignalBus = class {
+    listeners = {};
+    queue = [];
     on(type, fn) {
-      const previous = this._listeners.get(type) ?? [];
-      this._listeners.set(type, [...previous, fn]);
+      const previous = this.listeners[type] ?? [];
+      this.listeners[type] = [...previous, fn];
       return () => {
-        const current = this._listeners.get(type);
-        if (current) this._listeners.set(type, current.filter((listener) => listener !== fn));
+        this.listeners[type] = this.listeners[type]?.filter((listener) => listener !== fn);
       };
-    },
+    }
     emit(type, payload) {
-      if (!this._listeners.has(type)) return;
-      if (this._queue.length >= LIMITS.EVENTBUS_QUEUE_MAX) {
-        Telemetry.push({ type: "eventbus-overflow", dropped: type });
+      const subscribers = this.listeners[type];
+      if (!subscribers?.length) return;
+      if (this.queue.length >= LIMITS.EVENTBUS_QUEUE_MAX) {
+        Telemetry.push({ type: "eventbus-overflow", dropped: String(type) });
         return;
       }
-      this._queue.push({ type, payload });
-      if (this._queue.length > 1) return;
-      try {
-        for (const event of this._queue) {
-          for (const listener of this._listeners.get(event.type) ?? []) {
-            try {
-              listener(event.payload);
-            } catch (error) {
-              Logger.warn("event " + event.type, error);
-            }
+      this.queue.push(() => {
+        for (const listener of subscribers) {
+          try {
+            listener(payload);
+          } catch (error) {
+            Logger.warn("event " + String(type), error);
           }
         }
+      });
+      if (this.queue.length > 1) return;
+      try {
+        for (const dispatch of this.queue) dispatch();
       } finally {
-        this._queue.length = 0;
+        this.queue.length = 0;
       }
-    },
+    }
     clear() {
-      this._listeners.clear();
-      this._queue.length = 0;
+      this.listeners = {};
+      this.queue.length = 0;
     }
   };
+  var EventBus = new SignalBus();
   var MediaStore = {
     _instances: /* @__PURE__ */ new Map(),
     _mediaMap: /* @__PURE__ */ new WeakMap(),
@@ -1780,7 +1959,7 @@
       return id !== void 0 ? this._instances.get(id) : void 0;
     },
     getById(id) {
-      return this._instances.get(id);
+      return id === null ? void 0 : this._instances.get(id);
     },
     getActive() {
       return this._activeId !== null ? this._instances.get(this._activeId) ?? null : null;
@@ -1803,7 +1982,7 @@
     }
   };
 
-  // src/dispatch.js
+  // src/recovery/admission.ts
   var RecoveryThrottle = {
     _state: /* @__PURE__ */ new WeakMap(),
     canAttempt(media) {
@@ -1834,26 +2013,41 @@
       return this._state.get(media) || null;
     }
   };
-  var RecoveryReason = Object.freeze({
-    AUTO_PAUSE: "auto_pause",
-    STALL: "stall",
-    BUFFER: "buffer",
-    BACKGROUND: "background",
-    ERROR: "error",
-    DRM: "drm",
-    BUFFER_LOW: "buffer_low",
-    NETWORK: "network",
-    MSE_ERROR: "mse_error",
-    DETACHED: "detached",
-    UNKNOWN: "unknown"
-  });
-  var RecoveryLevel = Object.freeze({
-    SOFT: 1,
-    BUFFER: 2,
-    STREAM: 3,
-    PLAYER: 4,
-    HARD: 5
-  });
+  var RecoveryBudget = {
+    _windowStart: 0,
+    _totalAttempts: 0,
+    refresh() {
+      const now = Clock.mono();
+      if (!this._totalAttempts || now - this._windowStart >= CONST.RECOVERY_BUDGET_WINDOW_MS) {
+        this._windowStart = now;
+        this._totalAttempts = 0;
+      }
+    },
+    snapshot() {
+      this.refresh();
+      const { RECOVERY_BUDGET_MAX: maxPerWindow, RECOVERY_BUDGET_WINDOW_MS: windowMs } = CONST;
+      const totalAttempts = this._totalAttempts;
+      return {
+        totalAttempts,
+        windowMs,
+        maxPerWindow,
+        windowStart: this._windowStart,
+        remaining: maxPerWindow - totalAttempts
+      };
+    },
+    take() {
+      this.refresh();
+      if (this._totalAttempts >= CONST.RECOVERY_BUDGET_MAX) return false;
+      this._totalAttempts++;
+      return true;
+    },
+    reset() {
+      this._windowStart = 0;
+      this._totalAttempts = 0;
+    }
+  };
+
+  // src/recovery/dispatch.ts
   var RecoveryPriorityMap = Object.freeze({
     [RecoveryReason.STALL]: 10,
     [RecoveryReason.DRM]: 9,
@@ -1867,24 +2061,6 @@
     [RecoveryReason.UNKNOWN]: 2,
     [RecoveryReason.DETACHED]: 0
   });
-  var RecoveryBudget = {
-    _windowStart: 0,
-    _totalAttempts: 0,
-    take() {
-      const now = Clock.mono();
-      if (!this._totalAttempts || now - this._windowStart >= CONST.RECOVERY_BUDGET_WINDOW_MS) {
-        this._windowStart = now;
-        this._totalAttempts = 0;
-      }
-      if (this._totalAttempts >= CONST.RECOVERY_BUDGET_MAX) return false;
-      this._totalAttempts++;
-      return true;
-    },
-    reset() {
-      this._windowStart = 0;
-      this._totalAttempts = 0;
-    }
-  };
   var RECOVERY_REASONS = new Set(Object.values(RecoveryReason));
   function enqueueRecovery(ins, reason, priorityOverride) {
     if (!ins || !ins.media) return;
@@ -1899,6 +2075,25 @@
     if (MediaStore.getActive()?.media === ins.media) priority += 2;
     RecoveryDispatcher.enqueue(ins, reason, priority);
   }
+  var progressReasons = /* @__PURE__ */ new Set([
+    RecoveryReason.STALL,
+    RecoveryReason.BUFFER,
+    RecoveryReason.BUFFER_LOW
+  ]);
+  function obsolete({ instance, reason, source, position }) {
+    const { media } = instance;
+    if (instance.userPaused || instance.source !== source || instance.state === MEDIA_STATE.DESTROYED || instance.ac?.signal.aborted || !media.isConnected || media.error || media.seeking)
+      return true;
+    if (media.ended && !getConfig().recovery.recoverEnded) return true;
+    if (reason === RecoveryReason.AUTO_PAUSE || reason === RecoveryReason.BACKGROUND) return !media.paused;
+    return progressReasons.has(reason) && (media.paused || Math.abs(media.currentTime - position) > getConfig().watchdog.epsilon);
+  }
+  function priorityAt(item, now) {
+    return Math.min(
+      THRESHOLDS.MAX_AGED_PRIORITY,
+      item.priority + Math.floor((now - item.ts) / TIMING.PRIORITY_AGE_INTERVAL)
+    );
+  }
   var RecoveryDispatcher = {
     _queue: /* @__PURE__ */ new Map(),
     _delays: /* @__PURE__ */ new Map(),
@@ -1906,7 +2101,7 @@
     _inflight: /* @__PURE__ */ new Map(),
     _flushScheduled: false,
     _flushing: false,
-    _retryTimer: null,
+    _retryTimer: void 0,
     _retryAt: Infinity,
     _stopped: false,
     _executor: null,
@@ -1939,6 +2134,13 @@
         this._queue.delete(media);
       if (!this._queue.size) this._clearRetry();
     },
+    progress(media) {
+      const request = this._queue.get(media);
+      if (request && progressReasons.has(request.reason)) {
+        this._queue.delete(media);
+        if (!this._queue.size) this._clearRetry();
+      }
+    },
     cancel(media) {
       this.clearPause(media);
       this._queue.delete(media);
@@ -1965,7 +2167,8 @@
         reason,
         priority,
         ts: existing?.ts ?? now,
-        agedAt: existing?.agedAt ?? now
+        source: instance.source,
+        position: instance.media.currentTime
       });
       this._scheduleFlush();
     },
@@ -1986,36 +2189,33 @@
       this._clearRetry();
       this._retryAt = deadline;
       this._retryTimer = setTimeout(() => {
-        this._retryTimer = null;
+        this._retryTimer = void 0;
         this._retryAt = Infinity;
         this._flush();
       }, delay);
     },
     _clearRetry() {
       clearTimeout(this._retryTimer);
-      this._retryTimer = null;
+      this._retryTimer = void 0;
       this._retryAt = Infinity;
     },
     _orderedRequests() {
       const now = Clock.mono();
       const items = [...this._queue.values()];
-      for (const item of items) {
-        if (now - item.agedAt >= TIMING.PRIORITY_AGE_INTERVAL && item.priority < THRESHOLDS.MAX_AGED_PRIORITY) {
-          item.priority++;
-          item.agedAt = now;
-        }
-      }
-      return items.sort((a, b) => b.priority - a.priority || a.ts - b.ts);
+      return items.sort((a, b) => priorityAt(b, now) - priorityAt(a, now) || a.ts - b.ts);
     },
     async _start(instance, reason) {
-      const { media } = instance;
+      const { media, source } = instance;
       this._queue.delete(media);
       this.clearPause(media);
       this._inflight.set(media, instance);
       try {
-        const result = await Utils.safeAsync(() => this._executor(instance, reason), "dispatch:" + reason);
+        const result = await Utils.safeAsync(
+          () => this._executor(instance, reason),
+          "dispatch:" + reason
+        );
         if (this._stopped || APS.destroyed) return;
-        if (instance.ac?.signal.aborted || instance.userPaused || !getConfig().recovery.enabled) {
+        if (source !== instance.source || !RuntimeState.online || instance.ac?.signal.aborted || instance.userPaused || !getConfig().recovery.enabled) {
           CircuitBreaker.releaseProbe();
         } else if (result.ok && result.value === true) {
           CircuitBreaker.recordSuccess();
@@ -2033,7 +2233,8 @@
         this.clear();
         return;
       }
-      if (!RuntimeState.online || !this._executor || !this._queue.size || this._inflight.size >= LIMITS.RECOVERY_MAX_CONCURRENT || !CircuitBreaker.canRequest()) return;
+      if (!RuntimeState.online || !this._executor || !this._queue.size || this._inflight.size >= LIMITS.RECOVERY_MAX_CONCURRENT || !CircuitBreaker.canRequest())
+        return;
       this._flushing = true;
       try {
         for (const item of this._orderedRequests()) {
@@ -2041,7 +2242,7 @@
           const { instance, reason } = item;
           if (this._queue.get(instance.media) !== item) continue;
           const media = instance.media;
-          if (instance.userPaused || instance.state === MEDIA_STATE.DESTROYED || instance.ac?.signal.aborted || !media.isConnected || media.error || media.ended && !getConfig().recovery.recoverEnded || reason === RecoveryReason.AUTO_PAUSE && !media.paused || reason === RecoveryReason.BACKGROUND && !media.paused || this._inflight.has(media) || this.hasAttempt(media) || this._admit && !this._admit(instance, reason)) {
+          if (obsolete(item) || this._inflight.has(media) || this.hasAttempt(media)) {
             this._queue.delete(media);
             continue;
           }
@@ -2050,7 +2251,12 @@
             this._defer(delay);
             continue;
           }
-          if (this._inflight.size >= LIMITS.RECOVERY_MAX_CONCURRENT || !CircuitBreaker.canRequest()) break;
+          if (this._admit && !this._admit(instance, reason)) {
+            this._queue.delete(media);
+            continue;
+          }
+          if (this._inflight.size >= LIMITS.RECOVERY_MAX_CONCURRENT || !CircuitBreaker.canRequest())
+            break;
           if (!RecoveryBudget.take()) {
             this._defer(RecoveryBudget._windowStart + CONST.RECOVERY_BUDGET_WINDOW_MS - Clock.mono());
             break;
@@ -2075,7 +2281,8 @@
     stop() {
       this._stopped = true;
       this.cancelAll();
-      this._executor = this._admit = null;
+      this._executor = null;
+      this._admit = null;
     },
     get size() {
       return this._queue.size;
@@ -2092,9 +2299,13 @@
     }
   }
 
-  // src/state.js
+  // src/media/state.ts
   var S = MEDIA_STATE;
-  var TIMEOUTS = /* @__PURE__ */ new Map([[S.BUFFERING, 2e4], [S.STALLED, 15e3], [S.DRM, 6e4]]);
+  var TIMEOUTS = /* @__PURE__ */ new Map([
+    [S.BUFFERING, 2e4],
+    [S.STALLED, 15e3],
+    [S.DRM, 6e4]
+  ]);
   var NEXT = {
     [S.UNKNOWN]: [S.IDLE],
     [S.IDLE]: [S.BUFFERING, S.DRM, S.RECOVERING],
@@ -2121,16 +2332,19 @@
       const timeout = TIMEOUTS.get(state);
       if (!timeout) return;
       const delay = Math.max(timeout, getConfig().recovery.timeout * 1.5);
-      this._timers.set(ins, setTimeout(() => {
-        this._timers.delete(ins);
-        if (ins.state !== state || !ins.media.isConnected || ins.userPaused) return;
-        if (ins.media.paused) {
-          this.transition(ins, S.PAUSED_AUTO, REASONS.STATE_TIMEOUT_PREFIX + state);
-          RecoveryDispatcher.schedulePause(ins);
-        } else if (ins.media.readyState >= 3) {
-          this.transition(ins, S.PLAYING, REASONS.PLAYING);
-        }
-      }, delay));
+      this._timers.set(
+        ins,
+        setTimeout(() => {
+          this._timers.delete(ins);
+          if (ins.state !== state || !ins.media.isConnected || ins.userPaused) return;
+          if (ins.media.paused) {
+            this.transition(ins, S.PAUSED_AUTO, REASONS.STATE_TIMEOUT_PREFIX + state);
+            RecoveryDispatcher.schedulePause(ins);
+          } else if (ins.media.readyState >= 3) {
+            this.transition(ins, S.PLAYING, REASONS.PLAYING);
+          }
+        }, delay)
+      );
     },
     transition(instance, next, reason = "unknown") {
       if (!instance || !instance.media) return false;
@@ -2257,23 +2471,32 @@
   };
   function observeUserIntent(doc, signal) {
     const options = { capture: true, signal };
-    doc.addEventListener("pointerdown", (event) => {
-      const target = event.composedPath?.()[0] || event.target;
-      const media = Utils.isMedia(target) ? target : target?.closest?.("video, audio");
-      UserIntent.mark(media || null);
-      for (const ins of MediaStore.list()) {
-        if (ins.restoreMute !== void 0 && !ins.media.paused) Native.restoreMute(ins);
-      }
-    }, options);
-    doc.addEventListener("keydown", (event) => {
-      const target = event.composedPath?.()[0] || event.target;
-      if (target?.isContentEditable || target?.matches?.("input,textarea,select")) return;
-      if (!["Space", "KeyK", "MediaPlayPause", "MediaPause", "Enter"].includes(event.code)) return;
-      UserIntent.mark(Utils.isMedia(target) ? target : MediaStore.getActive()?.media || null);
-    }, options);
+    doc.addEventListener(
+      "pointerdown",
+      (event) => {
+        const target = event.composedPath?.()[0] || event.target;
+        const media = Utils.isMedia(target) ? target : target?.closest?.("video, audio");
+        UserIntent.mark(media || null);
+        for (const ins of MediaStore.list()) {
+          if (ins.restoreMute !== void 0 && !ins.media.paused) Native.restoreMute(ins);
+        }
+      },
+      options
+    );
+    doc.addEventListener(
+      "keydown",
+      (event) => {
+        const target = event.composedPath?.()[0] || event.target;
+        if (target instanceof HTMLElement && (target.isContentEditable || target.matches("input,textarea,select")))
+          return;
+        if (!["Space", "KeyK", "MediaPlayPause", "MediaPause", "Enter"].includes(event.code)) return;
+        UserIntent.mark(Utils.isMedia(target) ? target : MediaStore.getActive()?.media || null);
+      },
+      options
+    );
   }
 
-  // src/controls.js
+  // src/platform/controls.ts
   var MediaSessionAdapter = {
     _current: null,
     _source: null,
@@ -2306,7 +2529,7 @@
           session.metadata = new MediaMetadata({
             title,
             artist: location.hostname,
-            artwork: media.poster ? [{ src: media.poster }] : []
+            artwork: media.getAttribute("poster") ? [{ src: media.getAttribute("poster") }] : []
           });
         }, "session-metadata");
       }
@@ -2324,7 +2547,7 @@
     _bind(session, instance) {
       const { media } = instance;
       const seek = (time) => {
-        if (Number.isFinite(time) && Number.isFinite(media.duration))
+        if (time !== void 0 && Number.isFinite(time) && Number.isFinite(media.duration))
           media.currentTime = Math.max(0, Math.min(media.duration, time));
       };
       const actions = {
@@ -2340,22 +2563,30 @@
         seekforward: ({ seekOffset }) => seek(media.currentTime + (seekOffset ?? CONST.MEDIA_SESSION_SEEK_STEP)),
         seekto: ({ seekTime }) => seek(seekTime)
       };
-      for (const [action, handler] of Object.entries(actions)) {
-        const result = Utils.safe(() => session.setActionHandler(action, (details) => {
-          if (this._current === instance && !instance.ac.signal.aborted) handler(details);
-        }), "session-" + action);
+      for (const action of Object.keys(actions)) {
+        const handler = actions[action];
+        const result = Utils.safe(
+          () => session.setActionHandler(action, (details) => {
+            if (this._current === instance && !instance.ac.signal.aborted) handler(details);
+          }),
+          "session-" + action
+        );
         if (result.ok && !this._handlers.includes(action)) this._handlers.push(action);
       }
     }
   };
   var PlaybackRateGuard = {
     bind(instance) {
-      instance.media.addEventListener("ratechange", () => {
-        if (instance.state === MEDIA_STATE.DESTROYED) return;
-        if (getConfig().shield.rate && SitePluginRegistry.config.protectRate !== false) {
-          if (instance.media.playbackRate <= 0) instance.media.playbackRate = 1;
-        }
-      }, { capture: true, signal: instance.ac.signal });
+      instance.media.addEventListener(
+        "ratechange",
+        () => {
+          if (instance.state === MEDIA_STATE.DESTROYED) return;
+          if (getConfig().shield.rate && SitePluginRegistry.config.protectRate !== false) {
+            if (instance.media.playbackRate <= 0) instance.media.playbackRate = 1;
+          }
+        },
+        { capture: true, signal: instance.ac.signal }
+      );
     }
   };
   var OverlayCleaner = {
@@ -2372,8 +2603,7 @@
     },
     restore() {
       for (const [el, { key, value, old, priority }] of this._changes) {
-        if (el.style.getPropertyValue(key) === value)
-          el.style.setProperty(key, old, priority);
+        if (el.style.getPropertyValue(key) === value) el.style.setProperty(key, old, priority);
       }
       this._changes.clear();
     },
@@ -2393,58 +2623,21 @@
       }, "overlay");
     },
     unlockScroll() {
-      if (!getConfig().utility.unlockScroll || !document.body || document.fullscreenElement || document.querySelector("dialog[open],[aria-modal=true]")) return;
+      if (!getConfig().utility.unlockScroll || !document.body || document.fullscreenElement || document.querySelector("dialog[open],[aria-modal=true]"))
+        return;
       [document.body, document.documentElement].forEach((el) => {
         if (el.style.overflow === "hidden") this._set(el, "overflow", "");
       });
     }
   };
 
-  // src/scope.js
-  var PageScope = {
-    controller: new AbortController(),
-    timers: /* @__PURE__ */ new Map(),
-    get signal() {
-      return this.controller.signal;
-    },
-    listen(target, type, fn) {
-      target.addEventListener(type, fn, { capture: true, signal: this.signal });
-    },
-    defer(key, fn, delay) {
-      if (this.signal.aborted) return;
-      clearTimeout(this.timers.get(key));
-      this.timers.set(key, setTimeout(() => {
-        this.timers.delete(key);
-        if (!this.signal.aborted) fn();
-      }, delay));
-    },
-    close() {
-      this.controller.abort();
-      for (const id of this.timers.values()) clearTimeout(id);
-      this.timers.clear();
-    }
-  };
-  function patchProperty(target, key, descriptor) {
-    const original = Object.getOwnPropertyDescriptor(target, key);
-    Object.defineProperty(target, key, {
-      configurable: true,
-      enumerable: original?.enumerable ?? false,
-      ...descriptor
-    });
-    return () => {
-      const current = Object.getOwnPropertyDescriptor(target, key);
-      if (!current || current.value !== descriptor.value || current.get !== descriptor.get) return;
-      if (original) Object.defineProperty(target, key, original);
-      else delete target[key];
-    };
-  }
-
-  // src/background.js
+  // src/platform/background.ts
   var VisibilityShield = {
     _hiddenSince: 0,
     init() {
       const intercept = (event) => {
-        if (MediaStore.size && getConfig().shield.visibility && getConfig().shield.stopPropagation === "aggressive") event.stopImmediatePropagation();
+        if (RuntimeState.playbackActive && getConfig().shield.visibility && getConfig().shield.stopPropagation === "aggressive")
+          event.stopImmediatePropagation();
       };
       PageScope.listen(document, "visibilitychange", (event) => {
         if (Utils.visible()) {
@@ -2492,7 +2685,7 @@
       if (APS.destroyed || !cfg.background.enabled || this.active) return;
       this.active = true;
       this._session = new AbortController();
-      if (cfg.background.worker) this._startWorker();
+      this.syncWorker();
       if (cfg.background.silentAudio) this._startSilentAudio();
       if (cfg.background.navigatorLock) this._acquireLock();
       Logger.log("Background shield active");
@@ -2503,16 +2696,12 @@
       this._session = null;
       this._stopWorker();
       this._audioTimedOut = false;
-      if (this._fallbackTimer) {
-        clearInterval(this._fallbackTimer);
-        this._fallbackTimer = null;
-      }
       if (this.osc) {
-        Utils.safe(() => this.osc.stop(), "osc-stop");
+        Utils.safe(() => this.osc?.stop(), "osc-stop");
         this.osc = null;
       }
       if (this.audioCtx) {
-        Utils.safeAsync(() => this.audioCtx.close(), "ctx-close");
+        Utils.safeAsync(() => this.audioCtx?.close(), "ctx-close");
         this.audioCtx = null;
       }
       this._removeResumeListeners();
@@ -2537,10 +2726,14 @@
     },
     _removeResumeListeners() {
       if (this._resumeHandler) {
-        for (const t of this._resumeEvents)
-          document.removeEventListener(t, this._resumeHandler, true);
+        for (const t of this._resumeEvents) document.removeEventListener(t, this._resumeHandler, true);
         this._resumeHandler = null;
       }
+    },
+    syncWorker() {
+      const needed = this.active && !RuntimeState.visible && getConfig().background.worker;
+      if (!needed) this._stopWorker();
+      else if (!this.worker && !this._fallbackTimer) this._startWorker();
     },
     _workerTick() {
       if (!this.active || APS.destroyed || RuntimeState.visible) return;
@@ -2556,6 +2749,10 @@
       RecoveryDispatcher.flush();
     },
     _stopWorker() {
+      if (this._fallbackTimer) {
+        clearInterval(this._fallbackTimer);
+        this._fallbackTimer = null;
+      }
       if (this.worker) {
         this.worker.onmessage = this.worker.onerror = null;
         this.worker.terminate();
@@ -2570,24 +2767,23 @@
         Math.min(THRESHOLDS.WORKER_PING_MAX, getConfig().background.workerPing)
       );
       const { signal } = this._session;
-      const fallback = () => {
-        if (signal.aborted || this._fallbackTimer) return;
+      const fallback2 = () => {
+        if (signal.aborted || RuntimeState.visible || this._fallbackTimer) return;
         this._stopWorker();
         this._fallbackTimer = setInterval(() => this._workerTick(), ping);
       };
       try {
-        const blob = new Blob(
-          ["setInterval(() => postMessage(0), " + ping + ")"],
-          { type: "application/javascript" }
-        );
+        const blob = new Blob(["setInterval(() => postMessage(0), " + ping + ")"], {
+          type: "application/javascript"
+        });
         this._workerUrl = URL.createObjectURL(blob);
         this.worker = new Worker(this._workerUrl);
         this.worker.onmessage = () => {
           if (!signal.aborted) this._workerTick();
         };
-        this.worker.onerror = fallback;
+        this.worker.onerror = fallback2;
       } catch {
-        fallback();
+        fallback2();
       }
     },
     _startSilentAudio() {
@@ -2672,11 +2868,15 @@
           return;
         }
         this.lock = lock;
-        lock.addEventListener("release", () => {
-          if (lock !== this.lock) return;
-          this.lock = null;
-          if (this._wanted) this.monitor();
-        }, { once: true });
+        lock.addEventListener(
+          "release",
+          () => {
+            if (lock !== this.lock) return;
+            this.lock = null;
+            if (this._wanted) this.monitor();
+          },
+          { once: true }
+        );
       } catch (error) {
         Logger.trace("wake lock", error);
       } finally {
@@ -2693,15 +2893,21 @@
       this.release();
     },
     monitor() {
-      PageScope.defer("wake-lock", () => {
-        const playing = MediaStore.list().some(({ media }) => !media.paused && !media.ended && !media.error);
-        if (playing && Utils.visible() && getConfig().background.lock) this.request();
-        else this.release();
-      }, TIMING.WAKELOCK_DEBOUNCE);
+      PageScope.defer(
+        "wake-lock",
+        () => {
+          const playing = MediaStore.list().some(
+            ({ media }) => !media.paused && !media.ended && !media.error
+          );
+          if (playing && Utils.visible() && getConfig().background.lock) this.request();
+          else this.release();
+        },
+        TIMING.WAKELOCK_DEBOUNCE
+      );
     }
   };
 
-  // src/bridge.js
+  // src/platform/bridge.ts
   var PageBridge = {
     injected: false,
     degraded: false,
@@ -2714,12 +2920,17 @@
       const controller = new AbortController();
       this._restore.push(() => controller.abort());
       this.degraded = false;
-      const track = (type, cause) => document.addEventListener(type, () => {
-        this._recent = { cause, time: Clock.mono() };
-      }, { capture: true, signal: controller.signal });
+      const track = (type, cause) => document.addEventListener(
+        type,
+        () => {
+          this._recent = { cause, time: Clock.mono() };
+        },
+        { capture: true, signal: controller.signal }
+      );
       for (const type of ["visibilitychange", "pagehide", "freeze"]) track(type, "visibility");
       for (const type of ["blur", "focusout"]) track(type, "focus");
-      for (const type of ["pointerdown", "mousedown", "touchstart", "click", "keydown"]) track(type, "user");
+      for (const type of ["pointerdown", "mousedown", "touchstart", "click", "keydown"])
+        track(type, "user");
       const patch = (target, key, descriptor) => {
         try {
           this._restore.push(patchProperty(target, key, descriptor));
@@ -2746,10 +2957,18 @@
         }
       });
       if (shield.fakeVisibility) {
-        patch(document, "hidden", { get: () => false });
-        patch(document, "visibilityState", { get: () => "visible" });
+        patch(document, "hidden", {
+          get: () => RuntimeState.playbackActive ? false : Native.doc.hiddenGetter?.call(document) ?? false
+        });
+        patch(document, "visibilityState", {
+          get: () => RuntimeState.playbackActive ? "visible" : Native.doc.visibilityStateGetter?.call(document) ?? "visible"
+        });
       }
-      if (shield.fakeFocus) patch(document, "hasFocus", { value: () => true, writable: true });
+      if (shield.fakeFocus)
+        patch(document, "hasFocus", {
+          value: () => RuntimeState.playbackActive || (Native.doc.hasFocus?.call(document) ?? true),
+          writable: true
+        });
     },
     classify(stack) {
       if (Clock.mono() - this._recent.time < TIMING.USER_EVENT_WINDOW) return this._recent.cause;
@@ -2775,7 +2994,8 @@
         RecoveryDispatcher.cancel(media);
         return false;
       }
-      if (!getConfig().recovery.enabled || instance.userPaused || !PauseAnalyzer.isAuto(cause)) return false;
+      if (!getConfig().recovery.enabled || instance.userPaused || !PauseAnalyzer.isAuto(cause))
+        return false;
       const decision = PluginLifecycle.notifyPause(instance, cause);
       if (decision === "allow") {
         instance._allowPause = true;
@@ -2805,41 +3025,61 @@
     }
   };
 
-  // src/learning.js
+  // src/recovery/learning.ts
   var VERSION = 7;
-  var count = (n) => Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  var count = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : 0;
+  var empty = () => ({ lastAccess: 0, weights: null, outcomes: /* @__PURE__ */ new Map() });
   function readSite(raw) {
-    const site = /* @__PURE__ */ Object.create(null);
-    site._lastAccess = count(raw._lastAccess);
+    const site = empty();
+    site.lastAccess = count(raw._lastAccess);
     for (const [key, value] of Object.entries(raw)) {
-      if (!value || typeof value !== "object" || Array.isArray(value)) continue;
+      if (!isObject(value)) continue;
       if (key === "_weights") {
-        site._weights = Object.fromEntries(Object.entries(value).filter(([, n]) => Number.isFinite(n)));
+        const entries = Object.entries(value).filter(
+          (entry) => typeof entry[1] === "number" && Number.isFinite(entry[1])
+        );
+        site.weights = Object.fromEntries(entries);
       } else if (!key.startsWith("_") && key.length <= 160) {
-        site[key] = { success: count(value.success), failed: count(value.failed), lastFail: count(value.lastFail) };
+        site.outcomes.set(key, {
+          success: count(value.success),
+          failed: count(value.failed),
+          lastFail: count(value.lastFail)
+        });
       }
     }
     return site;
   }
   var LearningEngine = {
     storage: DEFAULTS.learning.storage,
-    data: /* @__PURE__ */ Object.create(null),
-    _saveTimer: null,
+    sites: /* @__PURE__ */ new Map(),
+    get data() {
+      return Object.fromEntries(
+        [...this.sites].map(([key, row]) => [
+          key,
+          {
+            _lastAccess: row.lastAccess,
+            _weights: row.weights,
+            ...Object.fromEntries(row.outcomes)
+          }
+        ])
+      );
+    },
+    _saveTimer: void 0,
     _dirtySites: /* @__PURE__ */ new Set(),
     load() {
       clearTimeout(this._saveTimer);
-      this._saveTimer = null;
+      this._saveTimer = void 0;
       const cfg = getConfig().learning;
       this.storage = cfg.storage;
-      this.data = /* @__PURE__ */ Object.create(null);
+      this.sites.clear();
       this._dirtySites.clear();
       if (!cfg.enabled) return;
       try {
-        const raw = JSON.parse(localStorage.getItem(this.storage));
-        if (!raw || !(raw._meta?.version >= 5 && raw._meta.version <= VERSION)) return;
+        const raw = JSON.parse(localStorage.getItem(this.storage) ?? "null");
+        if (!isObject(raw) || !isObject(raw._meta) || count(raw._meta.version) < 5 || count(raw._meta.version) > VERSION)
+          return;
         for (const [site, record] of Object.entries(raw)) {
-          if (site !== "_meta" && record && typeof record === "object")
-            this.data[site] = readSite(record);
+          if (site !== "_meta" && isObject(record)) this.sites.set(site, readSite(record));
         }
         this._prune();
       } catch (error) {
@@ -2849,22 +3089,23 @@
     _prune() {
       const { ttlDays, maxSites } = getConfig().learning;
       const cutoff = Clock.wall() - ttlDays * CONST.MS_PER_DAY;
-      const names = Object.keys(this.data).sort((a, b) => this.data[b]._lastAccess - this.data[a]._lastAccess);
-      names.forEach((site, index) => {
-        if (index >= maxSites || this.data[site]._lastAccess < cutoff) delete this.data[site];
+      const newest = [...this.sites].sort((a, b) => b[1].lastAccess - a[1].lastAccess);
+      newest.forEach(([site, record], index) => {
+        if (index >= maxSites || record.lastAccess < cutoff) this.sites.delete(site);
       });
     },
     _touch(site) {
-      const record = this.data[site] ??= /* @__PURE__ */ Object.create(null);
-      record._lastAccess = Clock.wall();
+      const record = this.sites.get(site) ?? empty();
+      this.sites.set(site, record);
+      record.lastAccess = Clock.wall();
       this._dirtySites.add(site);
-      if (this._saveTimer === null)
+      if (this._saveTimer === void 0)
         this._saveTimer = setTimeout(() => this.flush(), getConfig().learning.writeDebounce);
       return record;
     },
     flush() {
       clearTimeout(this._saveTimer);
-      this._saveTimer = null;
+      this._saveTimer = void 0;
       if (!this._dirtySites.size) return;
       try {
         this._prune();
@@ -2877,7 +3118,9 @@
     },
     record(site, key, success) {
       if (APS.destroyed || !getConfig().learning.enabled) return;
-      const item = this._touch(site)[key] ??= { success: 0, failed: 0, lastFail: 0 };
+      const rows = this._touch(site).outcomes;
+      const item = rows.get(key) ?? { success: 0, failed: 0, lastFail: 0 };
+      rows.set(key, item);
       if (success) item.success++;
       else {
         item.failed++;
@@ -2889,15 +3132,15 @@
     },
     shouldRecover(site, reason) {
       if (!getConfig().learning.enabled) return true;
-      const item = this.data[site]?.[reason];
+      const item = this.sites.get(site)?.outcomes.get(reason);
       if (!item || item.failed < 3 || !item.lastFail) return true;
       return this.confidence(site, reason) >= THRESHOLDS.LOW_CONFIDENCE_BLOCK || Clock.wall() - item.lastFail >= getConfig().recovery.maxBackoff;
     },
     confidence(site, key) {
-      const item = this.data[site]?.[key];
+      const item = this.sites.get(site)?.outcomes.get(key);
       if (!item || !getConfig().learning.enabled) return CONST.NEUTRAL_CONFIDENCE;
       if (item.lastFail && Clock.wall() - item.lastFail > CONST.LEARNING_FAIL_EXPIRY_DAYS * CONST.MS_PER_DAY) {
-        delete this._touch(site)[key];
+        this._touch(site).outcomes.delete(key);
         return CONST.NEUTRAL_CONFIDENCE;
       }
       return (item.success + 1) / (item.success + item.failed + 2);
@@ -2906,23 +3149,24 @@
       return this.confidence(site, "strat:" + name);
     },
     getWeights(site) {
-      return this.data[site]?._weights || null;
+      return this.sites.get(site)?.weights || null;
     },
     setWeights(site, weights) {
       if (!APS.destroyed && getConfig().learning.enabled)
-        this._touch(site)._weights = weights ? { ...weights } : null;
+        this._touch(site).weights = weights ? { ...weights } : null;
     },
     get dirtyCount() {
       return this._dirtySites.size;
     }
   };
 
-  // src/scoring.js
+  // src/media/scoring.ts
   var ScoreFunctions = {
     interaction(lastActionTs, lastInteractionTs, isLastMedia, now, decay) {
       let s = 0;
       if (isLastMedia && lastActionTs) s = Math.max(s, clamp01((decay - (now - lastActionTs)) / decay));
-      if (lastInteractionTs && now - lastInteractionTs < decay) s = Math.max(s, clamp01((decay - (now - lastInteractionTs)) / decay));
+      if (lastInteractionTs && now - lastInteractionTs < decay)
+        s = Math.max(s, clamp01((decay - (now - lastInteractionTs)) / decay));
       return s;
     },
     audio(muted, volume) {
@@ -2950,7 +3194,8 @@
     },
     composite(w, factors) {
       let sum = 0;
-      for (const k of Object.keys(w)) if (factors[k] !== void 0) sum += w[k] * factors[k];
+      for (const k of Object.keys(w))
+        if (factors[k] !== void 0) sum += w[k] * factors[k];
       return sum;
     }
   };
@@ -2964,7 +3209,15 @@
     _styleFrame: null,
     _rects: /* @__PURE__ */ new WeakMap(),
     _styleResults: /* @__PURE__ */ new WeakMap(),
-    _factorScratch: { interaction: 0, visibility: 0, audio: 0, progress: 0, duration: 0, momentum: 0, container: 0 },
+    _factorScratch: {
+      interaction: 0,
+      visibility: 0,
+      audio: 0,
+      progress: 0,
+      duration: 0,
+      momentum: 0,
+      container: 0
+    },
     defaultWeights: {
       interaction: 0.3,
       visibility: 0.18,
@@ -3007,13 +3260,16 @@
     },
     initObserver() {
       if (this._observer || typeof IntersectionObserver === "undefined") return;
-      this._observer = new IntersectionObserver((entries) => {
-        for (const e of entries) {
-          this._intersectionRatios.set(e.target, e.intersectionRatio);
-          const ins = MediaStore.get(e.target);
-          if (ins) this.markDirty(ins);
-        }
-      }, { threshold: [0, 0.25, 0.5, 0.75, 1] });
+      this._observer = new IntersectionObserver(
+        (entries) => {
+          for (const e of entries) {
+            this._intersectionRatios.set(e.target, e.intersectionRatio);
+            const ins = MediaStore.get(e.target);
+            if (ins) this.markDirty(ins);
+          }
+        },
+        { threshold: [0, 0.25, 0.5, 0.75, 1] }
+      );
     },
     observeMedia(media) {
       this.initObserver();
@@ -3050,7 +3306,10 @@
       const keys = Object.keys(this.defaultWeights);
       if (keys.every((key) => Number.isFinite(saved[key]) && saved[key] >= 0)) {
         const total = keys.reduce((sum, key) => sum + saved[key], 0);
-        if (total > 0) this.setAdaptiveWeights(Object.fromEntries(keys.map((key) => [key, saved[key] / total])));
+        if (total > 0)
+          this.setAdaptiveWeights(
+            Object.fromEntries(keys.map((key) => [key, saved[key] / total]))
+          );
       }
     },
     recordPlay(ins) {
@@ -3059,7 +3318,8 @@
     },
     score(ins, cfg) {
       const m = ins.media;
-      if (!m?.isConnected || m.ended || ins.state === MEDIA_STATE.DESTROYED || m.paused && !ins.recovering && ins.state !== MEDIA_STATE.PAUSED_AUTO && ins.state !== MEDIA_STATE.PAUSED_USER) return 0;
+      if (!m?.isConnected || m.ended || ins.state === MEDIA_STATE.DESTROYED || m.paused && !ins.recovering && ins.state !== MEDIA_STATE.PAUSED_AUTO && ins.state !== MEDIA_STATE.PAUSED_USER)
+        return 0;
       return ScoreFunctions.composite(this.weights, this._factorScores(ins, cfg || getConfig()));
     },
     _visRatio(media) {
@@ -3096,7 +3356,11 @@
       }
       const styleResult = this._styleResults.get(media);
       if (styleResult) {
-        const score2 = ScoreFunctions.container(styleResult.hasPlayerClass, styleResult.bestZ, styleResult.depth);
+        const score2 = ScoreFunctions.container(
+          styleResult.hasPlayerClass,
+          styleResult.bestZ,
+          styleResult.depth
+        );
         this._containerCache.set(media, { score: score2, _ts: Clock.wall(), pending: false });
         return { score: score2, provisional: false };
       }
@@ -3171,7 +3435,7 @@
       f.audio = ScoreFunctions.audio(m.muted, m.volume);
       f.progress = ScoreFunctions.progress(m.currentTime, m.duration);
       f.duration = ScoreFunctions.duration(ins.created, now);
-      f.momentum = ScoreFunctions.momentum(this.momentum.get(m), now);
+      f.momentum = ScoreFunctions.momentum(this.momentum.get(m) ?? 0, now);
       const containerResult = this._containerScore(m);
       f.container = containerResult.score;
       return f;
@@ -3209,13 +3473,14 @@
   var ScoringPipeline = {
     _incrementalFrame: null,
     _fullFrame: null,
-    _timer: null,
+    _timer: void 0,
     scheduleFullEval(delay = 0) {
       if (APS.destroyed || this._fullFrame !== null) return;
-      if (delay > 0 && this._timer !== null) return;
+      if (delay > 0 && this._timer !== void 0) return;
       this.cancelScheduled();
       const run = () => {
-        this._timer = this._fullFrame = null;
+        this._timer = void 0;
+        this._fullFrame = null;
         this.evaluateFull();
       };
       if (delay > 0) this._timer = setTimeout(run, delay);
@@ -3225,7 +3490,8 @@
       clearTimeout(this._timer);
       if (this._fullFrame !== null) cancelAnimationFrame(this._fullFrame);
       if (this._incrementalFrame !== null) cancelAnimationFrame(this._incrementalFrame);
-      this._timer = this._fullFrame = this._incrementalFrame = null;
+      this._timer = void 0;
+      this._fullFrame = this._incrementalFrame = null;
     },
     evaluateIncremental() {
       if (APS.destroyed || !IntentEngine.dirtyCount) return false;
@@ -3269,7 +3535,9 @@
     }
   };
   var ActiveMedia = {
-    history: new RingHistory(DEFAULTS.intent.history),
+    history: new RingHistory(
+      DEFAULTS.intent.history
+    ),
     evaluate() {
       ScoringPipeline.evaluateFull();
     },
@@ -3278,7 +3546,7 @@
     }
   };
 
-  // src/streams.js
+  // src/media/streams.ts
   var StreamState = Object.freeze({
     UNKNOWN: "unknown",
     NORMAL: "normal",
@@ -3352,7 +3620,7 @@
       return { ok: true, buffer };
     },
     isMSE(media) {
-      return typeof media.srcObject?.addSourceBuffer === "function" || (media.currentSrc || media.src || "").startsWith("blob:");
+      return media.srcObject != null && "addSourceBuffer" in media.srcObject || (media.currentSrc || media.src || "").startsWith("blob:");
     }
   };
   var BufferPredictor = {
@@ -3424,11 +3692,11 @@
       } else {
         instance._hlsNoProgress++;
       }
-      if (this.buffer(media) < cfg.hls.bufferThreshold && media.readyState < THRESHOLDS.READY_STATE_HAVE_FUTURE) {
+      if (!advanced && this.buffer(media) < cfg.hls.bufferThreshold && media.readyState < THRESHOLDS.READY_STATE_HAVE_FUTURE) {
         enqueueRecovery(instance, RecoveryReason.BUFFER);
       }
       try {
-        if (typeof MediaSource !== "undefined" && media.srcObject instanceof MediaSource && media.srcObject.readyState === "ended") {
+        if (typeof MediaSource !== "undefined" && media.srcObject instanceof MediaSource && !advanced && instance._hlsNoProgress === 2 && media.srcObject.readyState === "ended") {
           media.currentTime += cfg.hls.nudge;
         }
       } catch (e) {
@@ -3441,32 +3709,44 @@
       const enabled = () => getConfig().eme.enabled && getConfig().stream.eme;
       const media = instance.media;
       const opts = { capture: true, signal: instance.ac.signal };
-      media.addEventListener("encrypted", () => {
-        if (!enabled() || instance.state === MEDIA_STATE.DESTROYED) return;
-        const stream = StreamEngine.get(media);
-        if (stream) {
-          stream.state = StreamState.DRM_WAIT;
-          stream.eme = true;
-        }
-        StateMachine.transition(instance, MEDIA_STATE.DRM, REASONS.ENCRYPTED);
-      }, opts);
-      media.addEventListener("waitingforkey", () => {
-        if (!enabled() || instance.state === MEDIA_STATE.DESTROYED) return;
-        StateMachine.transition(instance, MEDIA_STATE.DRM, REASONS.WAITING_KEY);
-      }, opts);
-      media.addEventListener("keyadded", () => {
-        if (!enabled() || instance.state === MEDIA_STATE.DESTROYED) return;
-        if (media.paused && !instance.userPaused)
-          enqueueRecovery(instance, RecoveryReason.DRM);
-      }, opts);
+      media.addEventListener(
+        "encrypted",
+        () => {
+          if (!enabled() || instance.state === MEDIA_STATE.DESTROYED) return;
+          const stream = StreamEngine.get(media);
+          if (stream) {
+            stream.state = StreamState.DRM_WAIT;
+            stream.eme = true;
+          }
+          StateMachine.transition(instance, MEDIA_STATE.DRM, REASONS.ENCRYPTED);
+        },
+        opts
+      );
+      media.addEventListener(
+        "waitingforkey",
+        () => {
+          if (!enabled() || instance.state === MEDIA_STATE.DESTROYED) return;
+          StateMachine.transition(instance, MEDIA_STATE.DRM, REASONS.WAITING_KEY);
+        },
+        opts
+      );
+      media.addEventListener(
+        "keyadded",
+        () => {
+          if (!enabled() || instance.state === MEDIA_STATE.DESTROYED) return;
+          if (media.paused && !instance.userPaused) enqueueRecovery(instance, RecoveryReason.DRM);
+        },
+        opts
+      );
     },
     canRecover(instance) {
-      if (!getConfig().eme.enabled || !getConfig().stream.eme || instance.state !== MEDIA_STATE.DRM) return true;
+      if (!getConfig().eme.enabled || !getConfig().stream.eme || instance.state !== MEDIA_STATE.DRM)
+        return true;
       return instance.media.readyState >= THRESHOLDS.READY_STATE_MIN;
     }
   };
 
-  // src/playback.js
+  // src/media/playback.ts
   function isAttached(node) {
     if (!node.isConnected) return false;
     let doc = node.ownerDocument;
@@ -3504,8 +3784,8 @@
       _hlsNoProgress: 0,
       _hlsLastTime: 0,
       _transitioning: false,
-      _muteRestoreTimer: null,
-      _emptiedTimer: null,
+      _muteRestoreTimer: void 0,
+      _emptiedTimer: void 0,
       _reloading: false,
       recoveryLevel: 0,
       escalateCount: 0,
@@ -3569,7 +3849,8 @@
       for (const type of Object.keys(this._handlers)) media.addEventListener(type, handler, opts);
     },
     _play(ins) {
-      if (ins.state === MEDIA_STATE.PLAYING && ins.played && !ins.userPaused) return;
+      if (ins.media.paused || ins.state === MEDIA_STATE.PLAYING && ins.played && !ins.userPaused) return;
+      RecoveryDispatcher.progress(ins.media);
       ins.lastPlay = ins.lastProgress = Clock.wall();
       ins._watchTime = ins.lastTime = ins.media.currentTime || 0;
       ins.userPaused = ins._allowPause = false;
@@ -3631,7 +3912,11 @@
         ins._watchTime = ins.lastTime = media.currentTime || 0;
         ins.played = !media.paused && !media.ended;
         IntentEngine.resetMedia(ins);
-        StateMachine.transition(ins, ins.played ? MEDIA_STATE.PLAYING : MEDIA_STATE.IDLE, "source-changed");
+        StateMachine.transition(
+          ins,
+          ins.played ? MEDIA_STATE.PLAYING : MEDIA_STATE.IDLE,
+          "source-changed"
+        );
         ScoringPipeline.scheduleFullEval();
       }
       StreamEngine.forget(media);
@@ -3672,11 +3957,17 @@
       timeupdate(ins) {
         const time = ins.media.currentTime;
         if (Math.abs(time - ins.lastTime) <= TIMING.TIMEUPDATE_EPSILON) return;
+        RecoveryDispatcher.progress(ins.media);
         ins.lastTime = time;
         ins.lastProgress = Clock.wall();
         IntentEngine.markDirty(ins);
       },
+      seeking(ins) {
+        RecoveryDispatcher.progress(ins.media);
+      },
       seeked(ins) {
+        ins._watchTime = ins.lastTime = ins.media.currentTime;
+        HLSShield.resetProgress(ins);
         ins.lastProgress = Clock.wall();
         BufferPredictor.clear(ins.media);
         IntentEngine.markDirty(ins);
@@ -3692,7 +3983,7 @@
         MediaRegistry._source(ins, true);
         if (ins.ac.signal.aborted) return;
         ins._emptiedTimer = setTimeout(() => {
-          ins._emptiedTimer = null;
+          ins._emptiedTimer = void 0;
           if (!ins._reloading && !media.error && !media.src && !media.currentSrc && !media.srcObject)
             MediaRegistry.remove(media);
         }, grace);
@@ -3710,7 +4001,7 @@
     }
   };
 
-  // src/discovery.js
+  // src/media/discovery.ts
   function capturePlay(event) {
     if (Utils.isMedia(event.target) && !MediaStore.get(event.target)) MediaRegistry.add(event.target);
   }
@@ -3723,24 +4014,26 @@
       const proto = doc.defaultView?.Element?.prototype;
       const attach = proto?.attachShadow;
       if (!attach) return;
-      return Utils.safeSilent(() => patchProperty(proto, "attachShadow", {
-        writable: true,
-        value: function attachShadow(...args) {
-          const root = Reflect.apply(attach, this, args);
-          if (root.mode === "open" && this.isConnected && !APS.destroyed) {
-            Utils.safeSilent(() => {
-              let depth = 1;
-              for (let parent = this.getRootNode(); parent.host; parent = parent.host.getRootNode())
-                depth++;
-              if (depth <= getConfig().shadow.maxDepth) {
-                ShadowObserver.observe(root, depth);
-                if (root.childElementCount) MediaScanner.scan(root, false, depth);
-              }
-            });
+      return Utils.safeSilent(
+        () => patchProperty(proto, "attachShadow", {
+          writable: true,
+          value: function attachShadow(init) {
+            const root = attach.call(this, init);
+            if (root.mode === "open" && this.isConnected && !APS.destroyed) {
+              Utils.safeSilent(() => {
+                let depth = 1;
+                for (let parent = this.getRootNode(); "host" in parent && parent.host instanceof doc.defaultView.Element; parent = parent.host.getRootNode())
+                  depth++;
+                if (depth <= getConfig().shadow.maxDepth) {
+                  ShadowObserver.observe(root, depth);
+                  if (root.childElementCount) MediaScanner.scan(root, false, depth);
+                }
+              });
+            }
+            return root;
           }
-          return root;
-        }
-      })).value;
+        })
+      ).value;
     },
     isVisited(root) {
       return this._visited.has(root);
@@ -3830,7 +4123,7 @@
     _roots: /* @__PURE__ */ new Map(),
     _walks: [],
     _media: /* @__PURE__ */ new Set(),
-    _timer: null,
+    _timer: void 0,
     _running: false,
     scan(root = document, force = false, depth = 0) {
       if (!root || APS.destroyed) return;
@@ -3848,7 +4141,7 @@
       this._roots.set(root, { depth, force: force || !!this._roots.get(root)?.force });
     },
     drain() {
-      if (!this._running && this._timer === null && this._roots.size) this._drain();
+      if (!this._running && this._timer === void 0 && this._roots.size) this._drain();
     },
     _visit(node, force) {
       if (Utils.isMedia(node)) {
@@ -3864,21 +4157,21 @@
       this.queue(root, depth + 1, force);
     },
     _start(root, { depth, force }, cfg) {
-      if (root.nodeType === 1) {
+      if ("localName" in root) {
         if (!isAttached(root)) return;
         this._visit(root, force);
-      } else if (root.host && !isAttached(root.host)) return;
+      } else if ("host" in root && !isAttached(root.host)) return;
       const shadow = cfg.scanner.shadow && depth < cfg.shadow.maxDepth;
-      if (shadow) this._shadow(root, depth, force);
+      if (shadow && "localName" in root) this._shadow(root, depth, force);
       if (!root.childElementCount) return;
-      const doc = root.ownerDocument || root;
+      const doc = root.ownerDocument ?? document;
       const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
       this._walks.push({ walker, depth, force, shadow });
     },
     _drain() {
       if (APS.destroyed) return;
       this._running = true;
-      this._timer = null;
+      this._timer = void 0;
       const cfg = getConfig();
       const started = Clock.mono();
       let nodes = 0;
@@ -3925,7 +4218,7 @@
     },
     stop() {
       clearTimeout(this._timer);
-      this._timer = null;
+      this._timer = void 0;
       this._roots.clear();
       this._walks.length = 0;
       this._media.clear();
@@ -3933,10 +4226,11 @@
   };
   var DOMObserver = {
     _observer: null,
+    _restoreHosts: void 0,
     _added: /* @__PURE__ */ new Map(),
     _removed: false,
     _overflow: false,
-    _timer: null,
+    _timer: void 0,
     start() {
       if (this._observer) return;
       this._restoreHosts = ShadowObserver.watchHosts(document);
@@ -3948,13 +4242,15 @@
       if (APS.destroyed || this._overflow) return;
       for (const record of records) {
         if (record.type === "attributes") {
-          const node = record.target.localName === "source" ? record.target.parentElement : record.target;
+          const target = record.target;
+          const node = target.localName === "source" ? target.parentElement : target;
           if (Utils.isMedia(node) && !MediaStore.get(node)) this._added.set(node, depth);
           continue;
         }
         if (record.removedNodes.length) this._removed = true;
-        for (const node of record.addedNodes) {
-          if (node.nodeType !== 1) continue;
+        for (const child of record.addedNodes) {
+          if (child.nodeType !== 1) continue;
+          const node = child;
           if (node.localName === "source" && Utils.isMedia(node.parentElement))
             this._added.set(node.parentElement, depth);
           else this._added.set(node, depth);
@@ -3966,13 +4262,14 @@
         }
         if (this._overflow) break;
       }
-      if (this._timer !== null || !(this._removed || this._added.size || this._overflow)) return;
+      if (this._timer !== void 0 || !(this._removed || this._added.size || this._overflow)) return;
       this._timer = setTimeout(() => this.flush(), Utils.visible() ? 0 : TIMING.DOM_OBSERVER_BG_DELAY);
     },
     reconfigure() {
       this.stop();
       for (const { media } of MediaStore.list()) {
-        if (!getConfig().scanner.iframe && media.ownerDocument !== document || !getConfig().scanner.shadow && media.getRootNode()?.host) MediaRegistry.remove(media);
+        if (!getConfig().scanner.iframe && media.ownerDocument !== document || !getConfig().scanner.shadow && "host" in media.getRootNode())
+          MediaRegistry.remove(media);
       }
       this.start();
     },
@@ -3982,23 +4279,24 @@
       FrameBridge.prune();
     },
     flush() {
-      this._timer = null;
+      this._timer = void 0;
       if (APS.destroyed) return;
       if (this._removed || this._overflow) this.prune();
       if (this._overflow) MediaScanner.scan(document, true);
-      else for (const [node, depth] of this._added) {
-        if (!isAttached(node)) continue;
-        let parent = node.parentElement;
-        while (parent && !this._added.has(parent)) parent = parent.parentElement;
-        if (!parent) MediaScanner.queue(node, depth);
-      }
+      else
+        for (const [node, depth] of this._added) {
+          if (!isAttached(node)) continue;
+          let parent = node.parentElement;
+          while (parent && !this._added.has(parent)) parent = parent.parentElement;
+          if (!parent) MediaScanner.queue(node, depth);
+        }
       MediaScanner.drain();
       this._added.clear();
       this._removed = this._overflow = false;
     },
     stop() {
       clearTimeout(this._timer);
-      this._timer = null;
+      this._timer = void 0;
       if (this._observer) document.removeEventListener("play", capturePlay, true);
       this._observer?.disconnect();
       Utils.safeSilent(() => this._restoreHosts?.());
@@ -4012,12 +4310,65 @@
     }
   };
 
-  // src/scheduler.js
+  // src/core/deadlines.ts
+  var before = (a, b) => a.nextRun < b.nextRun || a.nextRun === b.nextRun && a.priority > b.priority;
+  var DeadlineQueue = class {
+    items = [];
+    get length() {
+      return this.items.length;
+    }
+    peek() {
+      return this.items[0];
+    }
+    clear() {
+      this.items.length = 0;
+    }
+    rebuild(items, eligible) {
+      this.clear();
+      for (const item of items) if (eligible(item)) this.items.push(item);
+      for (let i = (this.length >> 1) - 1; i >= 0; i--) this.down(i);
+    }
+    push(item) {
+      let index = this.items.length;
+      this.items.push(item);
+      while (index > 0) {
+        const parent = index - 1 >> 1;
+        if (!before(item, this.items[parent])) break;
+        this.items[index] = this.items[parent];
+        index = parent;
+      }
+      this.items[index] = item;
+    }
+    takeDue(now) {
+      const first = this.peek();
+      if (!first || first.nextRun > now) return;
+      const last = this.items.pop();
+      if (this.items.length) {
+        this.items[0] = last;
+        this.down(0);
+      }
+      return first;
+    }
+    down(index) {
+      const item = this.items[index];
+      while (index * 2 + 1 < this.length) {
+        let next = index * 2 + 1;
+        if (next + 1 < this.length && before(this.items[next + 1], this.items[next])) next++;
+        if (!before(this.items[next], item)) break;
+        this.items[index] = this.items[next];
+        index = next;
+      }
+      this.items[index] = item;
+    }
+  };
+
+  // src/core/scheduler.ts
   var Scheduler = {
-    _heap: [],
+    _current: null,
+    _heap: new DeadlineQueue(),
     _taskMap: /* @__PURE__ */ new Map(),
     _rafId: null,
-    _timerId: null,
+    _timerId: void 0,
     _ticking: false,
     _paused: false,
     _wakeAt: Infinity,
@@ -4028,41 +4379,11 @@
     _visible: true,
     _hasMedia: false,
     _active: false,
-    _siftUp(i) {
-      const heap = this._heap;
-      while (i > 0) {
-        const p = i - 1 >> 1;
-        if (heap[p].nextRun <= heap[i].nextRun) break;
-        const tmp = heap[p];
-        heap[p] = heap[i];
-        heap[i] = tmp;
-        i = p;
-      }
-    },
-    _siftDown(i) {
-      const heap = this._heap;
-      const n = heap.length;
-      while (true) {
-        let smallest = i;
-        const l = 2 * i + 1, r = 2 * i + 2;
-        if (l < n && heap[l].nextRun < heap[smallest].nextRun) smallest = l;
-        if (r < n && heap[r].nextRun < heap[smallest].nextRun) smallest = r;
-        if (smallest === i) break;
-        const tmp = heap[smallest];
-        heap[smallest] = heap[i];
-        heap[i] = tmp;
-        i = smallest;
-      }
-    },
-    _heapPush(task) {
-      this._heap.push(task);
-      this._siftUp(this._heap.length - 1);
-    },
     _isCurrent(task) {
       return !task.cancelled && this._taskMap.get(task.id) === task;
     },
     _eligible(task) {
-      return !task.paused && (!task.mediaOnly || this._hasMedia) && (!task.activeOnly || this._active) && !(this._visible ? task.foregroundSkip : task.backgroundSkip);
+      return !task.paused && (task.enabled?.() ?? true) && (!task.mediaOnly || this._hasMedia) && (!task.activeOnly || this._active) && !(this._visible ? task.foregroundSkip : task.backgroundSkip);
     },
     setActivity(hasMedia, active) {
       if (hasMedia === this._hasMedia && active === this._active) return;
@@ -4074,20 +4395,17 @@
       this._ensureRunning();
     },
     _rebuildHeap() {
-      this._heap = [...this._taskMap.values()].filter((task) => this._eligible(task) && task !== this._current);
-      for (let i = (this._heap.length >> 1) - 1; i >= 0; i--) this._siftDown(i);
+      this._heap.rebuild(this._taskMap.values(), (task) => task !== this._current && this._eligible(task));
     },
-    _heapPop() {
-      while (this._heap.length > 0) {
-        const top = this._heap[0];
-        const last = this._heap.pop();
-        if (this._heap.length) {
-          this._heap[0] = last;
-          this._siftDown(0);
-        }
-        if (this._isCurrent(top)) return top;
+    // Reconcile configuration changes without advancing every task to "now".
+    refresh() {
+      const now = Clock.mono();
+      for (const task of this._taskMap.values()) {
+        if (typeof task.interval === "function")
+          task.nextRun = Math.min(task.nextRun, now + this._interval(task));
       }
-      return null;
+      this._rebuildHeap();
+      this._ensureRunning();
     },
     _interval(task) {
       const value = typeof task.interval === "function" ? task.interval() : task.interval;
@@ -4100,6 +4418,7 @@
         fn,
         interval,
         priority,
+        enabled: opts.enabled,
         nextRun: 0,
         backgroundSkip: opts.backgroundSkip === true,
         foregroundSkip: opts.foregroundSkip === true,
@@ -4112,7 +4431,7 @@
       };
       task.nextRun = Clock.mono() + this._interval(task);
       this._taskMap.set(id, task);
-      if (this._eligible(task)) this._heapPush(task);
+      if (this._eligible(task)) this._heap.push(task);
       this._ensureRunning();
     },
     unregister(id) {
@@ -4214,8 +4533,8 @@
       const bgMult = cfg.perf.adaptive ? vis ? cfg.perf.foregroundMultiplier : cfg.perf.backgroundMultiplier : 1;
       const cpuMult = cfg.scheduler.adaptive && cfg.scheduler.fps && PerfState.cpuLoad > cfg.scheduler.highLoadThreshold ? 2 : 1;
       const budgetMs = vis ? LIMITS.SCHEDULER_TICK_BUDGET_MS : LIMITS.SCHEDULER_TICK_BUDGET_MS * 2;
-      while (!this._paused && this._heap.length > 0 && this._heap[0].nextRun <= now) {
-        const task = this._heapPop();
+      while (!this._paused) {
+        const task = this._heap.takeDue(now);
         if (!task) break;
         this._current = task;
         try {
@@ -4228,12 +4547,11 @@
         const scale = cfg.scheduler.adaptive ? this.scale : 1;
         const multiplier = boosted ? 1 : bgMult * cpuMult * scale;
         task.nextRun = now + Math.min(2147483647, this._interval(task) * multiplier);
-        this._heapPush(task);
+        this._heap.push(task);
         if (!task.critical && Clock.mono() - t0 > budgetMs) break;
       }
       this.lastTick = now;
-      if (telemetryEnabled)
-        Telemetry.perfMetrics.schedulerTickMs = Clock.mono() - t0;
+      if (telemetryEnabled) Telemetry.perfMetrics.schedulerTickMs = Clock.mono() - t0;
     },
     _ensureRunning() {
       if (this._paused || this._ticking || APS.destroyed) return;
@@ -4243,18 +4561,18 @@
       }
       const now = Clock.mono();
       const visible = Utils.visible();
-      const due = this._heap[0].nextRun;
+      const due = this._heap.peek().nextRun;
       const wakeAt = due;
       if (this._rafId !== null || this._wakeAt === wakeAt) return;
       clearTimeout(this._timerId);
-      this._timerId = null;
+      this._timerId = void 0;
       this._wakeAt = wakeAt;
       if (visible && wakeAt <= now) {
         this._rafId = requestAnimationFrame(() => this._wake());
       } else {
         const delay = Math.max(visible ? 1 : TIMING.MIN_SCHEDULER_DELAY, wakeAt - now);
         this._timerId = setTimeout(() => {
-          this._timerId = null;
+          this._timerId = void 0;
           if (Utils.visible()) this._rafId = requestAnimationFrame(() => this._wake());
           else this._wake();
         }, delay);
@@ -4276,31 +4594,42 @@
       if (this._rafId !== null) cancelAnimationFrame(this._rafId);
       if (this._sampleId !== null) cancelAnimationFrame(this._sampleId);
       clearTimeout(this._timerId);
-      this._sampleId = this._rafId = this._timerId = null;
+      this._sampleId = this._rafId = null;
+      this._timerId = void 0;
       this._wakeAt = Infinity;
     },
     stop() {
       this._paused = false;
       this._stopLoop();
-      this._heap.length = 0;
+      this._heap.clear();
       this._taskMap.clear();
       this._active = this._hasMedia = false;
     },
-    destroy() {
-      this.stop();
+    snapshot() {
+      const next = this._heap.peek();
+      return {
+        paused: this._paused,
+        visible: this._visible,
+        active: this._active,
+        queued: this._heap.length,
+        registered: this._taskMap.size,
+        nextTask: next?.id ?? null,
+        delay: next ? Math.max(0, Math.round(next.nextRun - Clock.mono())) : null
+      };
     },
     get tasks() {
       return this._taskMap;
     }
   };
 
-  // src/lifecycle.js
+  // src/app/lifecycle.ts
   var Lifecycle = {
+    restoreConsole: void 0,
     destroy() {
       if (APS.destroyed) return;
       APS.destroyed = true;
       APS.lifecycle = APS_LIFECYCLE.STOPPED;
-      RuntimeState.started = false;
+      RuntimeState.started = RuntimeState.playbackActive = false;
       const release = (label, fn) => {
         try {
           fn();
@@ -4338,21 +4667,19 @@
     }
   };
   function setupErrorIsolate() {
-    function listen(type, label, detail) {
-      PageScope.listen(window, type, (event) => {
-        if (!((event.error || event.reason) instanceof APSError)) return;
-        RuntimeState.errors++;
-        const monitor = ServiceContainer.get("runtimeMonitor");
-        if (monitor?.stats) monitor.stats.errors++;
-        CircuitBreaker.record();
-        if (getConfig().debug) Logger.error(label, event[detail]);
-      });
+    function record(error) {
+      if (!(error instanceof APSError)) return;
+      RuntimeState.errors++;
+      const monitor = ServiceContainer.get("runtimeMonitor");
+      if (monitor) monitor.stats.errors++;
+      CircuitBreaker.record();
+      if (getConfig().debug) Logger.error(error);
     }
-    listen("error", "error", "message");
-    listen("unhandledrejection", "promise", "reason");
+    PageScope.listen(window, "error", (event) => record(event.error));
+    PageScope.listen(window, "unhandledrejection", (event) => record(event.reason));
   }
 
-  // src/monitoring.js
+  // src/app/monitoring.ts
   var PerformanceMonitor = {
     samples: new RingHistory(CONST.PERF_SAMPLE_SIZE),
     measure() {
@@ -4426,6 +4753,7 @@
         telemetryBuffer: Telemetry.buffer.length,
         perfMetrics: Telemetry.metrics(),
         schedulerScale: Scheduler.scale,
+        scheduler: Scheduler.snapshot(),
         clockDrift: Clock.drift(),
         memory: mem,
         learningDirty: LearningEngine.dirtyCount
@@ -4433,7 +4761,7 @@
     }
   };
 
-  // src/strategies.js
+  // src/recovery/strategies.ts
   var RecoveryStrategyRegistry = {
     _strategies: [],
     _chainCache: null,
@@ -4448,7 +4776,14 @@
         if (escalation.has(name) && !chain.has(name)) continue;
         const { fn, opts } = STRATEGY_DEFINITIONS[name];
         const priority = chain.has(name) ? opts.priority : Math.max(1, opts.priority - THRESHOLDS.STRATEGY_FALLBACK_PRIORITY_PENALTY);
-        this._strategies.push({ name, fn, ...opts, priority, effectivePriority: priority, builtin: true });
+        this._strategies.push({
+          name,
+          fn,
+          ...opts,
+          priority,
+          effectivePriority: priority,
+          builtin: true
+        });
       }
       this._sort();
     },
@@ -4479,7 +4814,10 @@
         s.effectivePriority = s.priority * (0.5 + rate);
       }
       this._sort();
-      Logger.log("strategy chain reweighted", this.chain().map((s) => s.name));
+      Logger.log(
+        "strategy chain reweighted",
+        this.chain().map((s) => s.name)
+      );
     }
   };
   var ESCALATION_MAP = Object.freeze({
@@ -4509,6 +4847,15 @@
     await Native.safePlayWithFallback(ins.media, TIMING.MUTED_RESTORE_DEFAULT, ins, token);
     return !ins.media.paused;
   }
+  function nudge(media) {
+    const { seekable, currentTime } = media;
+    for (let i = 0; i < seekable.length; i++) {
+      if (currentTime >= seekable.start(i) && currentTime < seekable.end(i)) {
+        media.currentTime = Math.min(currentTime + TIMING.SEEK_NUDGE, seekable.end(i));
+        return;
+      }
+    }
+  }
   var STRATEGY_DEFINITIONS = {
     adapter: {
       fn: (ins, _reason, token) => playThroughAdapter(ins, token),
@@ -4532,10 +4879,7 @@
     seek: {
       fn: async (ins, _reason, token) => {
         const m = ins.media;
-        if (m.seekable.length > 0) {
-          const end = m.seekable.end(m.seekable.length - 1);
-          m.currentTime = Math.min(m.currentTime + TIMING.SEEK_NUDGE, end);
-        }
+        nudge(m);
         await Native.playWithCancellation(m, token);
         return !m.paused;
       },
@@ -4580,11 +4924,7 @@
     "buffer-recover": {
       fn: async (ins, _reason, token) => {
         try {
-          const m = ins.media;
-          if (m.seekable.length > 0) {
-            const end = m.seekable.end(m.seekable.length - 1);
-            m.currentTime = Math.min(m.currentTime + TIMING.SEEK_NUDGE, end);
-          }
+          nudge(ins.media);
         } catch (e) {
           Logger.trace("buffer-recover-seek", e);
         }
@@ -4607,24 +4947,27 @@
     "hard-reload": {
       fn: async (ins, _reason, token) => {
         const media = ins.media;
-        const src = media.currentSrc || media.src;
-        if (!src || !media.getAttribute("src") || media.srcObject || StreamEngine.isMSE(media)) return false;
+        const src = media.src;
+        if (!src || !media.getAttribute("src") || media.srcObject || StreamEngine.isMSE(media))
+          return false;
         const position = media.currentTime;
+        const original = media.getAttribute("src");
         token?.throwIfCancel();
         ins._reloading = true;
         try {
           media.removeAttribute("src");
           await Utils.sleep(TIMING.HARD_RELOAD_CLEAR_WAIT, token);
           if (media.getAttribute("src") || media.srcObject) return false;
-          media.src = src;
+          media.src = original;
           token?.throwIfCancel();
           Native.safeLoad(media);
           await Utils.sleep(TIMING.HARD_RELOAD_LOAD_WAIT, token);
           token?.throwIfCancel();
           if (media.srcObject || media.src !== src) return false;
-          if (position > 0) Utils.safeSilent(() => {
-            media.currentTime = position;
-          });
+          if (position > 0)
+            Utils.safeSilent(() => {
+              media.currentTime = position;
+            });
         } finally {
           ins._reloading = false;
         }
@@ -4651,11 +4994,12 @@
     }
   };
 
-  // src/recovery.js
+  // src/recovery/engine.ts
   var RecoveryEngine = {
     // Admission runs before taking a slot, charging the budget or changing state.
     eligible(ins, reason) {
-      if (!ins?.media || !this._canContinue(ins) || !RuntimeState.online || ins.media.seeking || !EMEGuard.canRecover(ins)) return false;
+      if (!ins?.media || !this._canContinue(ins) || !RuntimeState.online || ins.media.seeking || !EMEGuard.canRecover(ins))
+        return false;
       if (ins.played === false || ins.state === MEDIA_STATE.FAILED) return false;
       const cfg = getConfig();
       if (ins.media.ended) {
@@ -4683,16 +5027,19 @@
       const abort = () => token.cancel();
       instance.ac?.signal.addEventListener("abort", abort, { once: true });
       if (instance.ac?.signal.aborted) token.cancel();
-      const guard = setTimeout(() => {
-        timedOut = true;
-        token.cancel();
-      }, Math.min(cfg.recovery.timeout, cfg.recovery.recoveringTimeout));
+      const guard = setTimeout(
+        () => {
+          timedOut = true;
+          token.cancel();
+        },
+        Math.min(cfg.recovery.timeout, cfg.recovery.recoveringTimeout)
+      );
       try {
         return await token.run(() => this._doRecover(instance, reason, token, startedAt));
       } catch (error) {
-        if (error?.code !== "E_CANCELLED") throw error;
+        if (!(error instanceof APSError) || error.code !== "E_CANCELLED") throw error;
         if (timedOut && this._canContinue(instance))
-          return this._finish(instance, reason, null, startedAt, true);
+          return this._finish(instance, reason, void 0, startedAt, true);
         return false;
       } finally {
         clearTimeout(guard);
@@ -4731,11 +5078,12 @@
       const maxRetry = SitePluginRegistry.config.retry ?? cfg.retry;
       const chain = RecoveryStrategyRegistry.chain().slice();
       const delay = RecoveryPlanner.plan(reason).delay;
+      const initialTime = ins.media.currentTime;
       StateMachine.transition(ins, MEDIA_STATE.RECOVERING, REASONS.RECOVERY_PREFIX + reason);
       ins.attempts = (ins.attempts || 0) + 1;
       if (delay > 0) await Utils.sleep(delay, token);
-      if (!this._canContinue(ins, token)) return false;
-      if (!ins.media.paused && (reason === RecoveryReason.AUTO_PAUSE || reason === RecoveryReason.BACKGROUND))
+      if (!this._canContinue(ins, token) || ins.media.seeking) return false;
+      if (!ins.media.paused && (reason === RecoveryReason.AUTO_PAUSE || reason === RecoveryReason.BACKGROUND || Math.abs(ins.media.currentTime - initialTime) > getConfig().watchdog.epsilon))
         return this._finish(ins, reason, "resumed", startedAt);
       let result = await this._serialPhase(chain, ins, reason, token);
       if (!result && ins.attempts >= maxRetry && this._canContinue(ins, token))
@@ -4755,7 +5103,7 @@
             const position = media.currentTime;
             const delay = getConfig().recovery.verifyDelay;
             if (delay) await Utils.sleep(delay, token);
-            const stalled = reason === RecoveryReason.STALL || reason === RecoveryReason.BUFFER;
+            const stalled = reason === RecoveryReason.STALL || reason === RecoveryReason.BUFFER || reason === RecoveryReason.BUFFER_LOW;
             success = !media.paused && !media.ended && (!stalled || !delay || media.currentTime !== position);
           }
         } catch (error) {
@@ -4791,6 +5139,7 @@
       Telemetry.recordRecoveryTime(ms);
       LearningEngine.record(location.hostname, reason, success);
       if (success) {
+        ins.lastProgress = Clock.wall();
         ins.attempts = ins.recoveryLevel = ins.escalateCount = 0;
         RecoveryThrottle.recordSuccess(ins.media);
         StateMachine.transition(ins, MEDIA_STATE.PLAYING, REASONS.RECOVERY_SUCCESS);
@@ -4807,7 +5156,14 @@
     }
   };
 
-  // src/console.js
+  // src/app/console.ts
+  function snapshots(queries) {
+    const entries = Object.entries(queries).map(([name, query]) => [
+      name,
+      (...args) => structuredClone(query(...args))
+    ]);
+    return Object.fromEntries(entries);
+  }
   function mountDebugAPI(configureRuntime2, resetConfigPath2) {
     function resolveMedia(media) {
       if (typeof media !== "string") return media;
@@ -4850,6 +5206,9 @@
       },
       stats() {
         return RuntimeMonitor.report();
+      },
+      scheduler() {
+        return Scheduler.snapshot();
       },
       learning() {
         return LearningEngine.data;
@@ -4995,13 +5354,7 @@
       },
       /* ── Recovery diagnostics ───────────────────────────────────── */
       recoveryBudget() {
-        return {
-          windowStart: RecoveryBudget._windowStart,
-          totalAttempts: RecoveryBudget._totalAttempts,
-          maxPerWindow: CONST.RECOVERY_BUDGET_MAX,
-          windowMs: CONST.RECOVERY_BUDGET_WINDOW_MS,
-          remaining: Math.max(0, CONST.RECOVERY_BUDGET_MAX - RecoveryBudget._totalAttempts)
-        };
+        return RecoveryBudget.snapshot();
       },
       moduleHealth() {
         return ModuleRegistry.verifyAll();
@@ -5116,7 +5469,7 @@
       configure(patch, opts) {
         return configureRuntime2(patch, opts);
       },
-      debug: Object.fromEntries(Object.entries(debugQueries).map(([name, query]) => [name, (...args) => structuredClone(query(...args))])),
+      debug: snapshots(debugQueries),
       control: debugControls,
       rules: PluginHotReload,
       strategies: {
@@ -5133,15 +5486,17 @@
       enumerable: false
     });
     if (getConfig().antiDetect.stealth === "paranoid") {
-      PageScope.defer("console", () => Lifecycle.restoreConsole(), getConfig().timing.paranoidDelete);
+      PageScope.defer("console", () => Lifecycle.restoreConsole?.(), getConfig().timing.paranoidDelete);
     }
+    return api;
   }
 
-  // src/watchdog.js
+  // src/media/watchdog.ts
   var Watchdog = {
     check(ins, cfg = getConfig().watchdog) {
       const m = ins.media;
-      if (!cfg.enabled || ins.recovering || ins.userPaused || !m.isConnected || m.paused || m.ended || m.seeking || m.error) return;
+      if (!cfg.enabled || ins.recovering || ins.userPaused || !m.isConnected || m.paused || m.ended || m.seeking || m.error)
+        return;
       const now = Clock.wall();
       const { buffer } = StreamEngine.analyze(ins);
       const low = BufferPredictor.predict(ins, buffer);
@@ -5168,11 +5523,14 @@
     }
   };
 
-  // src/tasks.js
+  // src/app/tasks.ts
   function syncActivity() {
     if (APS.destroyed) return;
     const cfg = getConfig();
-    const active = MediaStore.list().some((ins) => !ins.userPaused && !ins.media.error && ins.played && (ins.media.ended ? cfg.recovery.recoverEnded : !ins.media.paused || ins.state === MEDIA_STATE.RECOVERING || ins.state === MEDIA_STATE.PAUSED_AUTO));
+    const active = MediaStore.list().some(
+      (ins) => !ins.userPaused && !ins.media.error && ins.played && (ins.media.ended ? cfg.recovery.recoverEnded : !ins.media.paused || ins.state === MEDIA_STATE.RECOVERING || ins.state === MEDIA_STATE.PAUSED_AUTO)
+    );
+    RuntimeState.playbackActive = active && cfg.recovery.enabled;
     Scheduler.setActivity(MediaStore.size > 0, active);
     if (active && cfg.background.enabled && cfg.recovery.enabled) BackgroundShield.start();
     else if (BackgroundShield.active) BackgroundShield.stop();
@@ -5201,8 +5559,19 @@
       1,
       { backgroundSkip: true }
     );
-    Scheduler.register("cleanup", () => DOMObserver.prune(), () => getConfig().scanner.gcInterval, 2);
-    Scheduler.register("watchdog", () => Watchdog.sweepAll(), () => getConfig().watchdog.interval, 10, active);
+    Scheduler.register(
+      "cleanup",
+      () => DOMObserver.prune(),
+      () => getConfig().scanner.gcInterval,
+      2
+    );
+    Scheduler.register(
+      "watchdog",
+      () => Watchdog.sweepAll(),
+      () => getConfig().watchdog.interval,
+      10,
+      { ...active, enabled: () => getConfig().watchdog.enabled }
+    );
     Scheduler.register(
       "score-incremental",
       () => ScoringPipeline.evaluateIncremental(),
@@ -5210,39 +5579,78 @@
       6,
       media
     );
-    Scheduler.register("score-full", () => ScoringPipeline.evaluateFull(), CONST.SCORE_FULL_INTERVAL, 3, media);
+    Scheduler.register(
+      "score-full",
+      () => ScoringPipeline.evaluateFull(),
+      CONST.SCORE_FULL_INTERVAL,
+      3,
+      media
+    );
     Scheduler.register(
       "recovery-sweep",
       sweep,
       () => SitePluginRegistry.config.interval || getConfig().recovery.interval,
       8,
-      active
+      { ...active, enabled: () => getConfig().recovery.enabled }
     );
     Scheduler.register(
       "strategy-reweight",
       () => RecoveryStrategyRegistry.reweight(),
       CONST.STRATEGY_REWEIGHT_INTERVAL,
       1,
-      foreground
+      { ...foreground, enabled: () => getConfig().learning.enabled }
     );
-    Scheduler.register("wake-monitor", () => WakeLockManager.monitor(), CONST.WAKE_MONITOR_INTERVAL, 3, foreground);
-    Scheduler.register("stream-monitor", () => {
-      if (getConfig().recovery.enabled)
-        MediaStore.forEach((ins) => {
-          if (ins._hlsActive) HLSShield.check(ins);
-        });
-    }, () => getConfig().hls.checkInterval, 5, active);
-    Scheduler.register("cache-prune", () => RuntimeState.pruneCaches(), LIMITS.CACHE_PRUNE_INTERVAL, 0, media);
-    Scheduler.register("performance", () => PerformanceMonitor.measure(), CONST.PERF_MONITOR_INTERVAL, 2, foreground);
-    Scheduler.register("health", () => RuntimeMonitor.sampleHealth(), () => getConfig().health.interval, 0, active);
-    Scheduler.register("utilities", () => {
-      const { unlockScroll, hideOverlay } = getConfig().utility;
-      if (unlockScroll) OverlayCleaner.unlockScroll();
-      if (hideOverlay) OverlayCleaner.clean();
-    }, CONST.UTILITY_CLEAN_INTERVAL, 1, foreground);
+    Scheduler.register("wake-monitor", () => WakeLockManager.monitor(), CONST.WAKE_MONITOR_INTERVAL, 3, {
+      ...foreground,
+      enabled: () => getConfig().background.lock && !!navigator.wakeLock
+    });
+    Scheduler.register(
+      "stream-monitor",
+      () => {
+        if (getConfig().recovery.enabled)
+          MediaStore.forEach((ins) => {
+            if (ins._hlsActive) HLSShield.check(ins);
+          });
+      },
+      () => getConfig().hls.checkInterval,
+      5,
+      {
+        ...active,
+        enabled: () => getConfig().recovery.enabled && getConfig().hls.enabled && getConfig().stream.mse && getConfig().stream.hls
+      }
+    );
+    Scheduler.register(
+      "cache-prune",
+      () => RuntimeState.pruneCaches(),
+      LIMITS.CACHE_PRUNE_INTERVAL,
+      0,
+      media
+    );
+    Scheduler.register("performance", () => PerformanceMonitor.measure(), CONST.PERF_MONITOR_INTERVAL, 2, {
+      ...foreground,
+      enabled: () => getConfig().scheduler.fps
+    });
+    Scheduler.register(
+      "health",
+      () => RuntimeMonitor.sampleHealth(),
+      () => getConfig().health.interval,
+      0,
+      { ...active, enabled: () => getConfig().telemetry.enabled }
+    );
+    Scheduler.register(
+      "utilities",
+      () => {
+        const { unlockScroll, hideOverlay } = getConfig().utility;
+        if (unlockScroll) OverlayCleaner.unlockScroll();
+        if (hideOverlay) OverlayCleaner.clean();
+      },
+      CONST.UTILITY_CLEAN_INTERVAL,
+      1,
+      { ...foreground, enabled: () => getConfig().utility.hideOverlay || getConfig().utility.unlockScroll }
+    );
   }
 
-  // src/settings.js
+  // src/app/settings.ts
   function resizeHistories() {
     const { limits, intent } = getConfig();
     ActiveMedia.history = ActiveMedia.history.resize(intent.history);
@@ -5253,7 +5661,7 @@
   }
   function restoreSettings() {
     try {
-      const saved = JSON.parse(localStorage.getItem(CONFIG_PERSIST_KEY));
+      const saved = JSON.parse(localStorage.getItem(CONFIG_PERSIST_KEY) ?? "null");
       if (!saved) return;
       const result = ConfigValidator.validate(saved.overrides ?? saved);
       if (!result.ok) return Logger.warn("Ignored invalid settings", result.errors);
@@ -5263,13 +5671,6 @@
       Logger.trace("Settings unavailable", error);
     }
   }
-  var intervals = {
-    recovery: ["recovery-sweep"],
-    watchdog: ["watchdog"],
-    scanner: ["scan", "cleanup"],
-    hls: ["stream-monitor"],
-    health: ["health"]
-  };
   function applyChange(previous, patch) {
     const next = getConfig();
     const changed = (key) => previous[key] !== next[key];
@@ -5302,14 +5703,14 @@
       const players = MediaStore.list().slice().sort((a, b) => b.score - a.score);
       let kept = 0;
       for (const { media } of players)
-        if (!MediaRegistry.matches(media) || ++kept > next.filters.maxManaged) MediaRegistry.remove(media);
+        if (!MediaRegistry.matches(media) || ++kept > next.filters.maxManaged)
+          MediaRegistry.remove(media);
     }
     if (changed("scanner") || changed("shadow")) DOMObserver.reconfigure();
     if (changed("filters") || changed("scanner") || changed("shadow")) MediaScanner.scan(document, true);
     if (!next.recovery.enabled) RecoveryDispatcher.cancelAll();
     else if (!previous.recovery.enabled) recoverAll();
-    for (const [section, ids] of Object.entries(intervals))
-      if (changed(section)) for (const id of ids) Scheduler.reschedule(id);
+    Scheduler.refresh();
     syncActivity();
     if (MediaStore.size && (changed("intent") || changed("learning") || changed("filters")))
       ScoringPipeline.scheduleFullEval();
@@ -5326,13 +5727,16 @@
     if (!result.ok) return { ok: false, errors: result.errors };
     const previous = getConfig();
     ConfigStore.patch(result.value);
-    applyChange(previous, result.value);
+    if (previous !== getConfig()) applyChange(previous, result.value);
     if (persist) {
       try {
-        localStorage.setItem(CONFIG_PERSIST_KEY, JSON.stringify({
-          _schemaVersion: ConfigStore._schemaVersion,
-          overrides: ConfigStore._overrides
-        }));
+        localStorage.setItem(
+          CONFIG_PERSIST_KEY,
+          JSON.stringify({
+            _schemaVersion: ConfigStore._schemaVersion,
+            overrides: ConfigStore.overridesForStorage
+          })
+        );
       } catch {
         return { ok: false, errors: ["Applied in memory, storage unavailable"] };
       }
@@ -5340,33 +5744,12 @@
     return { ok: true };
   }
 
-  // src/startup.js
+  // src/app/startup.ts
   function registerServices() {
-    const services = {
-      mediaStore: MediaStore,
-      eventBus: EventBus,
-      scheduler: Scheduler,
-      stateMachine: StateMachine,
-      intentEngine: IntentEngine,
-      recoveryDispatcher: RecoveryDispatcher,
-      recoveryEngine: RecoveryEngine,
-      learningEngine: LearningEngine,
-      telemetry: Telemetry,
-      runtimeMonitor: RuntimeMonitor,
-      mediaRegistry: MediaRegistry,
-      streamEngine: StreamEngine,
-      pluginRegistry: SitePluginRegistry,
-      strategyRegistry: RecoveryStrategyRegistry,
-      emeGuard: EMEGuard,
-      pauseAnalyzer: PauseAnalyzer,
-      configStore: ConfigStore,
-      scoringPipeline: ScoringPipeline,
-      cacheManager: CacheManager,
-      watchdog: Watchdog,
-      hlsShield: HLSShield,
-      bufferPredictor: BufferPredictor
-    };
-    for (const [name, service] of Object.entries(services)) ServiceContainer.register(name, service);
+    ServiceContainer.register("eventBus", EventBus);
+    ServiceContainer.register("runtimeMonitor", RuntimeMonitor);
+    ServiceContainer.register("scheduler", Scheduler);
+    ServiceContainer.register("recoveryDispatcher", RecoveryDispatcher);
   }
   function connectPlayers() {
     EventBus.on(APS_EVENTS.INSTANCE_ADDED, ({ instance }) => {
@@ -5405,16 +5788,21 @@
   function connectPage() {
     const resume = () => {
       if (!MediaStore.size) return;
-      PageScope.defer("resume", () => {
-        recoverAll();
-        RecoveryDispatcher.flush();
-      }, TIMING.GLOBAL_RECOVER_DELAY);
+      PageScope.defer(
+        "resume",
+        () => {
+          recoverAll();
+          RecoveryDispatcher.flush();
+        },
+        TIMING.GLOBAL_RECOVER_DELAY
+      );
     };
     const syncVisibility = () => {
       Utils.invalidateVisibility();
       RuntimeState.visible = Utils.visible();
       if (RuntimeState.visible) Clock.resync();
       Scheduler.onVisibilityChange(RuntimeState.visible);
+      BackgroundShield.syncWorker();
       if (!RuntimeState.visible) WakeLockManager.release();
       else if (MediaStore.size) WakeLockManager.monitor();
     };
@@ -5487,6 +5875,6 @@
     observer.observe(document, { childList: true });
   }
 
-  // src/main.js
+  // src/main.ts
   boot();
 })();

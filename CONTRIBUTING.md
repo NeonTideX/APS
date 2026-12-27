@@ -4,17 +4,19 @@ Preserve deliberate pauses and keep the extension and userscript on the same run
 
 ## Local workflow
 
-Use Node.js 22 or newer. Install the locked build tools with `npm ci --ignore-scripts`. Edit the shared ES modules in [src](./src/) or the extension-specific files in [extension](./extension/) and run `npm run build` followed by `npm run validate`. Commit the regenerated `APS.user.js` with its sources. Keep `dist/` local.
+Use Node.js 22 or newer. Install the locked build tools with `npm ci --ignore-scripts`. Edit the strict TypeScript modules in [src](./src/) or the extension-specific files in [extension](./extension/) and run `npm run build` followed by `npm run validate`. Commit the regenerated `APS.user.js` with its sources. Keep `dist/` and `release/` local. Run `npm run typecheck` to check the browser and tooling projects independently of the generated installer. Use `npm run format` to format TypeScript and extension assets.
 
 | Area | Start here |
 | --- | --- |
-| Startup, configuration and teardown | [startup](./src/startup.js), [config](./src/config.js), [settings](./src/settings.js), [lifecycle](./src/lifecycle.js), [scope](./src/scope.js) |
-| Runtime primitives and events | [core](./src/core.js), [runtime](./src/runtime.js), [events](./src/events.js) |
-| Media discovery and intent | [discovery](./src/discovery.js), [playback](./src/playback.js), [state](./src/state.js), [scoring](./src/scoring.js) |
-| Scheduling and recovery | [tasks](./src/tasks.js), [scheduler](./src/scheduler.js), [dispatch](./src/dispatch.js), [recovery](./src/recovery.js), [strategies](./src/strategies.js) |
-| Browser and player integration | [bridge](./src/bridge.js), [background](./src/background.js), [controls](./src/controls.js), [adapters](./src/adapters.js), [streams](./src/streams.js), [watchdog](./src/watchdog.js) |
-| Extension toolbar | [panel](./extension/popup.html), [popup script](./extension/popup.js), [relay](./extension/relay.js), [page handler](./extension/page.js), [protocol](./extension/protocol.js) |
-| Learning and diagnostics | [learning](./src/learning.js), [console](./src/console.js), [monitoring](./src/monitoring.js), [telemetry](./src/telemetry.js) |
+| Startup, configuration and teardown | [startup](./src/app/startup.ts), [config](./src/core/config.ts), [settings](./src/app/settings.ts), [lifecycle](./src/app/lifecycle.ts), [scope](./src/core/scope.ts) |
+| Runtime primitives and events | [core](./src/core/primitives.ts), [runtime](./src/core/runtime.ts), [events](./src/core/events.ts) |
+| Media discovery and intent | [discovery](./src/media/discovery.ts), [playback](./src/media/playback.ts), [state](./src/media/state.ts), [scoring](./src/media/scoring.ts) |
+| Scheduling and recovery | [tasks](./src/app/tasks.ts), [scheduler](./src/core/scheduler.ts), [dispatch](./src/recovery/dispatch.ts), [recovery](./src/recovery/engine.ts), [strategies](./src/recovery/strategies.ts) |
+| Browser and player integration | [bridge](./src/platform/bridge.ts), [background](./src/platform/background.ts), [controls](./src/platform/controls.ts), [adapters](./src/platform/adapters.ts), [streams](./src/media/streams.ts), [watchdog](./src/media/watchdog.ts) |
+| Extension toolbar | [panel](./extension/popup.html), [popup script](./extension/popup.ts), [relay](./extension/relay.ts), [page handler](./extension/page.ts), [protocol](./extension/protocol.ts) |
+| Learning and diagnostics | [learning](./src/recovery/learning.ts), [console](./src/app/console.ts), [monitoring](./src/app/monitoring.ts), [telemetry](./src/core/telemetry.ts) |
+
+Shared public types are exported from [src/api.ts](./src/api.ts). Keep domain types in [model.ts](./src/core/model.ts), queue ordering in [deadlines.ts](./src/core/deadlines.ts), retry limits in [admission.ts](./src/recovery/admission.ts) and JSON validation in [rules.ts](./src/platform/rules.ts).
 
 Keep module initialization free of browser side effects until `boot()`. Use the page scope for global listeners and the instance abort signal for player listeners. Give asynchronous recovery operations a cancellation path and release resources even if the player never replies. Preserve the console API and storage keys or document a migration.
 
@@ -22,7 +24,7 @@ Treat page messages as untrusted. Keep the extension relay limited to the four c
 
 ## Validation
 
-The [test fixture](./scripts/runtime-fixture.cjs) bundles actual module exports and creates an isolated runtime per case. Add a small regression case for behavior changes. For browser-facing changes, exercise the affected path with a reproducible page. Identify the browser, installation format and any untested cases in the report.
+The [test fixture](./scripts/runtime-fixture.ts) bundles actual module exports and creates an isolated runtime per case. Add a small regression case for behavior changes. For browser-facing changes, exercise the affected path with a reproducible page. Identify the browser, installation format and any untested cases in the report.
 
 CI checks the generated userscript and runtime on Node.js 22 and 24. Successful main-branch push builds provide the unpacked extension as an artifact. Build tools and GitHub Actions are pinned.
 

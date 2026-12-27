@@ -1,0 +1,15 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib":["ES2024","DOM","DOM.Iterable"],
+    "types": [
+      "node",
+      "chrome"
+    ]
+  },
+  "include": [
+    "scripts/**/*.ts",
+    "test/**/*.ts",
+    "src/**/*.d.ts"
+  ]
+}

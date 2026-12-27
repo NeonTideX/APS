@@ -7,6 +7,7 @@ on:
       - 'APS.user.js'
       - 'src/**'
       - 'scripts/**'
+      - 'tsconfig*.json'
       - 'package.json'
       - 'package-lock.json'
       - 'extension.template.json'
@@ -19,6 +20,7 @@ on:
       - 'APS.user.js'
       - 'src/**'
       - 'scripts/**'
+      - 'tsconfig*.json'
       - 'package.json'
       - 'package-lock.json'
       - 'extension.template.json'
@@ -52,7 +54,7 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm ci --ignore-scripts
-      - name: Verify distribution, syntax and runtime behavior
+      - name: Check TypeScript, distributions and runtime behavior
         run: npm run validate
       - name: Build Chromium extension
         if: matrix.node == 24 && github.event_name == 'push'

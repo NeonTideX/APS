@@ -1,45 +1,75 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AntiPause Suite</title>
-  <link rel="stylesheet" href="popup.css">
-  <script defer src="popup.js"></script>
-</head>
-<body>
-  <header>
-    <svg aria-hidden="true" viewBox="0 0 32 32" width="31" height="31" fill="none">
-      <rect width="32" height="32" rx="10" fill="#163a32"/>
-      <path d="M7 16h3l3-9 5 18 3-9h4" stroke="#bcf68d" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>
-    <h1>AntiPause Suite</h1>
-    <span id="version"></span>
-  </header>
-  <main>
-    <section aria-label="Playback on this page">
-      <p class="eyebrow"><span id="light"></span>ON THIS PAGE</p>
-      <h2 id="status">Connecting…</h2>
-      <p id="count">Checking for audio and video</p>
-      <svg class="wave" viewBox="0 0 130 106" aria-hidden="true" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="4">
-        <path opacity=".3" d="M4 62v5m8-12v20m8-32v40m8-34v27m8-23v14m8-23v33m8-45v56m8-61v70"/>
-        <path d="M68 40v40m8-21v5m8-22v34m8-62v76m8-62v58m8-39v22m8-15v12m8-8v4"/>
-      </svg>
-    </section>
-    <div class="setting">
-      <div>
-        <strong id="label">Automatic recovery</strong>
-        <p>Applies until you reload this page</p>
-      </div>
-      <button id="toggle" role="switch" aria-checked="false" aria-labelledby="label" disabled></button>
-    </div>
-    <button id="scan" disabled>
-      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M2 7a6 6 0 0 1 10-3l1 1m0-4v4H9M14 9a6 6 0 0 1-10 3l-1-1m0 4v-4h4"/>
-      </svg>
-      <span>Rescan page</span>
-    </button>
-    <p id="notice" role="status"></p>
-  </main>
-</body>
+    <head>
+        <meta charset="utf-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <title>AntiPause Suite</title>
+        <link rel="stylesheet" href="popup.css" />
+        <script defer src="popup.js"></script>
+    </head>
+    <body>
+        <header>
+            <svg aria-hidden="true" viewBox="0 0 32 32" width="31" height="31" fill="none">
+                <rect width="32" height="32" rx="10" fill="#163a32" />
+                <path
+                    d="M7 16h3l3-9 5 18 3-9h4"
+                    stroke="#bcf68d"
+                    stroke-width="2.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                />
+            </svg>
+            <h1>AntiPause Suite</h1>
+            <span id="version"></span>
+        </header>
+        <main>
+            <section aria-label="Playback on this page">
+                <p class="eyebrow"><span id="light"></span>ON THIS PAGE</p>
+                <h2 id="status">Connecting…</h2>
+                <p id="count">Checking for audio and video</p>
+                <svg
+                    class="wave"
+                    viewBox="0 0 130 106"
+                    aria-hidden="true"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-linecap="round"
+                    stroke-width="4"
+                >
+                    <path opacity=".3" d="M4 62v5m8-12v20m8-32v40m8-34v27m8-23v14m8-23v33m8-45v56m8-61v70" />
+                    <path d="M68 40v40m8-21v5m8-22v34m8-62v76m8-62v58m8-39v22m8-15v12m8-8v4" />
+                </svg>
+            </section>
+            <div class="setting">
+                <div>
+                    <strong id="label">Automatic recovery</strong>
+                    <p>Applies until you reload this page</p>
+                </div>
+                <button
+                    id="toggle"
+                    role="switch"
+                    aria-checked="false"
+                    aria-labelledby="label"
+                    disabled
+                ></button>
+            </div>
+            <button id="scan" disabled>
+                <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.6"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                >
+                    <path d="M2 7a6 6 0 0 1 10-3l1 1m0-4v4H9M14 9a6 6 0 0 1-10 3l-1-1m0 4v-4h4" />
+                </svg>
+                <span>Rescan page</span>
+            </button>
+            <p id="notice" role="status"></p>
+        </main>
+    </body>
 </html>

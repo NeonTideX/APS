@@ -1,8 +1,8 @@
 {
   "name": "antipause-suite",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
-  "description": "Playback monitoring and recovery for HTML media, distributed as a Chromium extension and a userscript.",
+  "description": "TypeScript playback monitoring and recovery for HTML audio and video in Chromium and userscript managers.",
   "license": "GPL-3.0-or-later",
   "repository": {
     "type": "git",
@@ -13,17 +13,25 @@
     "url": "https://github.com/NeonTideX/APS/issues"
   },
   "scripts": {
-    "build": "node scripts/build.mjs",
-    "check": "node scripts/build.mjs --check && node --check APS.user.js",
-    "test": "node --test",
-    "validate": "npm run check && npm test"
+    "build": "tsx scripts/build.ts",
+    "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.tools.json",
+    "check": "tsx scripts/build.ts --check && node --check APS.user.js",
+    "test": "tsx --test test/*.test.ts",
+    "validate": "npm run typecheck && npm run check && npm test",
+    "format": "prettier --write src extension scripts test",
+    "package:release": "npm run build && tsx scripts/package-release.ts"
   },
   "engines": {
     "node": ">=22"
   },
   "devDependencies": {
+    "@types/chrome": "0.3.10",
+    "@types/node": "22.20.8",
     "esbuild": "0.28.2",
-    "fflate": "0.8.4"
+    "fflate": "0.8.4",
+    "prettier": "3.10.3",
+    "tsx": "4.23.16",
+    "typescript": "5.9.3"
   },
   "type": "module"
 }

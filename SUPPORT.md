@@ -1,8 +1,8 @@
 # Support
 
-Start with the [README](README.md) and [changelog](CHANGELOG.md). Downloads and release notes are available on the [Releases page](https://github.com/NeonTideX/APS/releases).
+Start with the [README](README.md) and [changelog](CHANGELOG.md). Get both installation formats and checksums from [the latest release](https://github.com/NeonTideX/APS/releases/latest).
 
-Before reporting unexpected pauses, check that only one copy of APS is active. Reload the tab after changing installation formats. Use `window.__APS23.debug.lifecycle()` to confirm startup and `window.__APS23.control.destroy()` to compare behavior without APS until the next reload.
+Before reporting unexpected pauses, check that only one copy of APS is active. Reload the tab after changing installation formats. Use `window.__APS23.debug.scheduler()` to inspect pending tasks, `window.__APS23.debug.lifecycle()` to confirm startup and `window.__APS23.control.destroy()` to compare behavior without APS until the next reload.
 
 ## Extension toolbar
 

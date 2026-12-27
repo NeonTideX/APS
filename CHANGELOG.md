@@ -1,6 +1,24 @@
 # Changelog
 
-## Unreleased (1.2.0)
+## 1.3.0 - 2026-12-27
+
+This is the first tagged release with both the Chromium toolbar and the standalone userscript. It includes the work from the 1.1 and 1.2 main builds. The existing V1 userscript identity, console API and storage keys remain available.
+
+### Playback
+
+- Drop queued stall and buffer requests when playback advances, a seek begins or the player switches sources. Verify actual progress before accepting a stall recovery.
+- Keep small seek adjustments within the current seekable range and avoid nudging streams that are already advancing.
+- Order equal deadlines by priority and remove disabled tasks from the scheduler. Limit the optional worker to hidden playback activity and keep native focus and visibility values while idle.
+- Update the toolbar from playback events while it is open. Its controls apply to the current document.
+
+### TypeScript and delivery
+
+- Move the runtime, extension, build scripts and tests to strict TypeScript. Separate browser integrations, media discovery, recovery, scheduling and startup.
+- Preserve stored learning records and validate imported rules before applying a batch. Reapplying equivalent settings leaves running services alone.
+- Add a type-only API entry and a scheduler snapshot. Produce a readable userscript and compact extension bundles from the shared engine.
+- Check every extension archive entry and publish SHA-256 digests for the installers and documentation.
+
+## 1.2.0 (main build)
 
 ### Extension and delivery
 
