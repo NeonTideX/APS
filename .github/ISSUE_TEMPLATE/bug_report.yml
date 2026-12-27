@@ -5,7 +5,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Include APS version, browser version, operating system, and userscript manager/version.
+      description: Include the APS version or commit, operating system, browser version and installation method (Chromium extension or userscript with manager/version).
     validations:
       required: true
   - type: textarea

@@ -1,6 +1,22 @@
 # Changelog
 
-## Unreleased
+## Unreleased (1.1.0)
+
+### Installation and development
+
+- Add a Chromium Manifest V3 extension and keep the existing userscript name, namespace and storage keys. Choose one installation format per page.
+- Split the runtime into ES modules. A locked esbuild toolchain produces both formats from one entry point and derives their versions from package.json.
+- Check the generated userscript in CI and publish an unpacked extension artifact for main-branch pushes. Prepare both formats and checksums for future tagged releases.
+- Expose the documented console API with default settings. Debug logging remains opt-in.
+
+### Playback and resource management
+
+- Sleep between scheduled deadlines, switch timers on visibility changes and sample frame timing independently of scheduler idle time.
+- Observe dynamic players in same-origin frames and open shadow roots. Process shadow-host walks in slices, preserve state across DOM moves and release detached trees.
+- Cancel delayed and active recovery on deliberate pause, removal or shutdown. Await player adapters before falling back to native playback and avoid starting idle media on background ticks.
+- Share buffer samples across watchdog checks and key visibility measurements by element. Avoid attributing unrelated page errors to the APS circuit breaker.
+- Install page hooks directly in the page context and restore the original descriptors on shutdown. The legacy bridge.cspFallback option is accepted for stored configuration compatibility.
+- Restore learning data before applying saved weights and flush pending writes on shutdown. Keep custom rules across registry rebuilds.
 
 - Resetting the shadow DOM cache now disconnects its observers. Stopping APS also releases them so teardown can finish clearing state timers.
 

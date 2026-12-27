@@ -1,0 +1,21 @@
+// ==UserScript==
+// @name         AntiPause Suite V1
+// @namespace    aps-v23
+// @version      {{version}}
+// @description  Recover unexpected media pauses with user-intent detection, playback monitoring, and background support.
+// @homepageURL  https://github.com/NeonTideX/APS
+// @supportURL   https://github.com/NeonTideX/APS/issues
+// @match        *://*/*
+// @run-at       document-start
+// @grant        none
+// @noframes
+// @license      GPL-3.0-or-later
+// ==/UserScript==
+
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 AntiPause Suite contributors
+// This program is free software: you can redistribute it and/or modify it
+// under the terms of the GNU General Public License as published by the
+// Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+// This program is distributed without any warranty. See LICENSE for details.

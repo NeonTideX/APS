@@ -4,7 +4,7 @@
 
 ## Validation
 
-<!-- For code changes, report regression tests and relevant browser checks. For documentation changes, describe what you verified. -->
+<!-- For runtime changes, regenerate APS.user.js with npm run build. Report validation, browser checks and the installation format used. -->
 
 ## Compatibility
 

@@ -1,0 +1,259 @@
+import { PlayerDOMUtils, PluginHotReload, SitePluginRegistry } from './adapters.js';
+import { WakeLockManager } from './background.js';
+import { PageBridge } from './bridge.js';
+import { ConfigStore, LIMITS, getConfig } from './config.js';
+import { APS, CONST, Clock, MEDIA_STATE, REASONS } from './core.js';
+import { MediaScanner, ShadowObserver } from './discovery.js';
+import { RecoveryBudget, RecoveryDispatcher, RecoveryThrottle, recoverAll } from './dispatch.js';
+import { Assert, MediaStore } from './events.js';
+import { LearningEngine } from './learning.js';
+import { Lifecycle } from './lifecycle.js';
+import { RuntimeMonitor } from './monitoring.js';
+import { RecoveryEngine } from './recovery.js';
+import { CacheManager, CircuitBreaker, ModuleRegistry, RuntimeState, ServiceContainer } from './runtime.js';
+import { Scheduler } from './scheduler.js';
+import { PageScope, patchProperty } from './scope.js';
+import { IntentEngine } from './scoring.js';
+import { PauseAnalyzer, StateMachine, UserIntent } from './state.js';
+import { RecoveryStrategyRegistry } from './strategies.js';
+import { BufferPredictor, HLSShield, StreamEngine } from './streams.js';
+import { Telemetry } from './telemetry.js';
+
+export function mountDebugAPI(configureRuntime, rebuildStrategies) {
+
+    function resolveMedia(media) {
+        if (typeof media !== 'string') return media;
+        return MediaStore.list().find(instance => instance.media.currentSrc === media)?.media;
+    }
+
+    const debugQueries = {
+        lifecycle()       { return APS.lifecycle; },
+        modules()         { return ModuleRegistry.status; },
+        services()        { return ServiceContainer.names; },
+        media() {
+            return MediaStore.list().map(i => ({
+                src: i.media.currentSrc, state: i.state, score: i.score,
+                time: i.media.currentTime, duration: i.media.duration,
+                history: i.historyRing ? i.historyRing.toArray() : [],
+                metrics: i.metrics,
+                recoveryLevel: i.recoveryLevel, escalateCount: i.escalateCount,
+                stream: StreamEngine.get(i.media)
+            }));
+        },
+        active() {
+            const a = MediaStore.getActive();
+            return a ? { src: a.media.currentSrc, state: a.state, score: a.score, metrics: a.metrics } : null;
+        },
+        adapter() {
+            const a = MediaStore.getActive();
+            return a ? SitePluginRegistry.detectAdapter(a).name : null;
+        },
+        strategy()        { return SitePluginRegistry.activeName; },
+        stats()           { return RuntimeMonitor.report(); },
+        learning()        { return LearningEngine.data; },
+        pauseLog()        { return PauseAnalyzer.log; },
+        pauseStats()      { return PauseAnalyzer.stats(); },
+        bridge() {
+            return { injected: PageBridge.injected, degraded: PageBridge.degraded,
+                     protocol: LIMITS.BRIDGE_PROTOCOL_VERSION };
+        },
+        visible()         { return RuntimeState.visible; },
+        online()          { return RuntimeState.online; },
+        wakeLock()        { return !!WakeLockManager.lock; },
+        telemetry()       { return Telemetry.dump(); },
+        telemetryExport(format) { return Telemetry.export(format); },
+        perfMetrics()     { return Telemetry.metrics(); },
+        adaptiveWeights() { return IntentEngine.weights; },
+        dispatchQueue()   { return RecoveryDispatcher.size; },
+        dispatchPending() { return RecoveryDispatcher.pending; },
+        hlsInfo() {
+            return MediaStore.list()
+                .filter(i => HLSShield.isMSE(i.media))
+                .map(i => ({
+                    src: i.media.currentSrc,
+                    bufferAhead: HLSShield.buffer(i.media).toFixed(2) + 's',
+                    noProgress: i._hlsNoProgress
+                }));
+        },
+        strategyChain() {
+            return RecoveryStrategyRegistry.chain().map(s => ({
+                name: s.name, priority: s.priority, effectivePriority: s.effectivePriority
+            }));
+        },
+        clockDrift()      { return { drift: Clock.drift(), offset: Clock._offset }; },
+        cacheSize()       { return CacheManager.size; },
+        circuitState()    { return CircuitBreaker._state; },
+
+        /* ── Extended diagnostics ────────────────────────────── */
+        bootLayers() {
+            const { layers, cyclic } = ModuleRegistry.topoLayers();
+            return { layers, cyclic };
+        },
+        lastPauseSource() { return UserIntent.lastPauseSource; },
+        dirtyCount()      { return IntentEngine.dirtyCount; },
+        priorityBoostedTasks() {
+            const result = [];
+            for (const [, t] of Scheduler.tasks) {
+                if (t.critical) result.push({ id: t.id, priority: t.priority, nextRun: t.nextRun });
+            }
+            return result;
+        },
+        idleTasks() {
+            const result = [];
+            for (const [, t] of Scheduler.tasks) {
+                if (t.foregroundSkip) result.push({ id: t.id, interval: t.interval });
+            }
+            return result;
+        },
+        containerScoreDetail(media) {
+            const m = resolveMedia(media);
+            if (!m) return null;
+            const cached = IntentEngine._containerCache.get(m);
+            const styleResult = IntentEngine._styleResults.get(m);
+            return {
+                cached: cached ? { score: cached.score, pending: cached.pending, ts: cached._ts } : null,
+                styleResult: styleResult || null,
+                hasPlayerClass: styleResult?.hasPlayerClass ?? false,
+                bestZ: styleResult?.bestZ ?? 0,
+                depth: styleResult?.depth ?? 0
+            };
+        },
+        playerContainer(media) {
+            const m = resolveMedia(media);
+            if (!m) return null;
+            const container = PlayerDOMUtils.getContainer(m);
+            if (!container) return null;
+            return {
+                tagName: container.tagName,
+                id: container.id || null,
+                className: container.className || null,
+                zIndex: getComputedStyle(container).zIndex
+            };
+        },
+        hasCustomControls(media) {
+            const m = resolveMedia(media);
+            if (!m) return false;
+            return PlayerDOMUtils.hasCustomControls(m);
+        },
+        bufferPrediction(media) {
+            const m = resolveMedia(media);
+            if (!m) return null;
+            const ins = MediaStore.get(m);
+            if (!ins) return null;
+            const buffer = StreamEngine.bufferAhead(m);
+            const velocity = BufferPredictor.velocity(ins);
+            const willStall = BufferPredictor.predict(ins, buffer);
+            return { buffer: buffer.toFixed(2) + 's', velocity: velocity.toFixed(3) + ' B/s', willStall };
+        },
+        configDirtyPaths()  { return ConfigStore.dirtyPaths; },
+        recoveryThrottle(media) {
+            const m = resolveMedia(media);
+            if (!m) return null;
+            return RecoveryThrottle.getState(m);
+        },
+        activeStateTimers() { return StateMachine._activeTimerIds.size; },
+
+        /* ── Recovery diagnostics ───────────────────────────────────── */
+        recoveryBudget() {
+            return {
+                windowStart: RecoveryBudget._windowStart,
+                totalAttempts: RecoveryBudget._totalAttempts,
+                maxPerWindow: CONST.RECOVERY_BUDGET_MAX,
+                windowMs: CONST.RECOVERY_BUDGET_WINDOW_MS,
+                remaining: Math.max(0, CONST.RECOVERY_BUDGET_MAX - RecoveryBudget._totalAttempts)
+            };
+        },
+        moduleHealth()      { return ModuleRegistry.verifyAll(); },
+        taskStats()         { return Telemetry.perfMetrics.taskStats; },
+        assertEnabled()     { return Assert._enabled; }
+    };
+
+    const debugControls = {
+        recover()           { recoverAll(); RecoveryDispatcher.flush(); },
+        scan()              { MediaScanner.scan(); },
+        forceScan()         { MediaScanner.scan(document, true); return 'Forced full rescan'; },
+        reweightStrategies(){ RecoveryStrategyRegistry.reweight(); return 'Strategy chain reweighted'; },
+        resetAdaptiveWeights() {
+            IntentEngine.resetWeights();
+            LearningEngine.setWeights(location.hostname, null);
+            return 'Adaptive weights reset';
+        },
+        clearUserPause() {
+            for (const i of MediaStore.list()) {
+                i.userPaused = false;
+                if (i.state === MEDIA_STATE.PAUSED_USER)
+                    StateMachine.transition(i, MEDIA_STATE.IDLE, REASONS.CLEAR_USER_PAUSE);
+            }
+        },
+        clearTelemetry()    { Telemetry.clear(); },
+        rebuildStrategyChain() { rebuildStrategies(); return 'Strategy chain rebuilt'; },
+        resyncClock()       { Clock.resync(); return 'Clock resynced, drift: ' + Clock.drift().toFixed(1) + 'ms'; },
+        cancelRecovery(src) {
+            let count = 0;
+            for (const ins of MediaStore.list()) {
+                if (!src || ins.media.currentSrc === src) {
+                    RecoveryEngine.cancelRecovery(ins.media);
+                    count++;
+                }
+            }
+            return count + ' recoveries cancelled';
+        },
+        pruneCache() {
+            RuntimeState.pruneCaches();
+            return 'Cache pruned, size: ' + RuntimeState.cacheSize;
+        },
+        resetConfigPath(path) {
+            ConfigStore.resetPath(path);
+            return 'Config path "' + path + '" reset to default';
+        },
+        resetCircuitBreaker() { CircuitBreaker.reset(); return 'Circuit breaker reset'; },
+        destroy()             { Lifecycle.destroy(); },
+
+        /* ── Extended diagnostics ────────────────────────────── */
+        resetShadowCache() {
+            ShadowObserver.reset();
+            return 'Shadow DOM cache reset';
+        },
+        flushDirty() {
+            const changed = IntentEngine.evaluateDirty(getConfig());
+            return 'Dirty eval: ' + (changed ? 'score changed' : 'no change') + ', dirty=' + IntentEngine.dirtyCount;
+        },
+
+        /* ── Recovery diagnostics ───────────────────────────────────── */
+        resetRecoveryBudget() {
+            RecoveryBudget.reset();
+            return 'Recovery budget reset';
+        },
+        pauseTask(id) {
+            Scheduler.pauseTask(id);
+            return 'Task "' + id + '" paused';
+        },
+        resumeTask(id) {
+            Scheduler.resumeTask(id);
+            return 'Task "' + id + '" resumed';
+        },
+        enableAssert()  { Assert.enable(); return 'Assertions enabled'; },
+        disableAssert() { Assert.disable(); return 'Assertions disabled'; }
+    };
+
+    const api = {
+        version: APS.version,
+        get config() { return getConfig(); },
+        configure(patch, opts) { return configureRuntime(patch, opts); },
+        debug: debugQueries,
+        control: debugControls,
+        rules: PluginHotReload,
+        strategies: {
+            list() { return RecoveryStrategyRegistry.chain().map(s => s.name); },
+            register: RecoveryStrategyRegistry.register.bind(RecoveryStrategyRegistry),
+            unregister: RecoveryStrategyRegistry.unregister.bind(RecoveryStrategyRegistry)
+        }
+    };
+
+    Lifecycle.restoreConsole = patchProperty(window, '__APS23', {
+        value: api, writable: true, enumerable: false
+    });
+    if (getConfig().antiDetect.stealth === 'paranoid') {
+        PageScope.defer('console', () => Lifecycle.restoreConsole(), getConfig().timing.paranoidDelete);
+    }
+}

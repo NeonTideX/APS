@@ -1,0 +1,20 @@
+{
+  "manifest_version": 3,
+  "name": "AntiPause Suite",
+  "description": "Monitor audio and video playback and recover unexpected pauses or stalls while respecting user pauses.",
+  "minimum_chrome_version": "111",
+  "content_scripts": [
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "aps.js"
+      ],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": false
+    }
+  ]
+}

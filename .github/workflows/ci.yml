@@ -5,14 +5,22 @@ on:
     branches: [main]
     paths:
       - 'APS.user.js'
+      - 'src/**'
+      - 'scripts/**'
       - 'package.json'
+      - 'package-lock.json'
+      - 'extension.template.json'
       - 'test/**'
       - '.github/**'
       - '*.md'
   pull_request:
     paths:
       - 'APS.user.js'
+      - 'src/**'
+      - 'scripts/**'
       - 'package.json'
+      - 'package-lock.json'
+      - 'extension.template.json'
       - 'test/**'
       - '.github/**'
       - '*.md'
@@ -41,5 +49,16 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: ${{ matrix.node }}
-      - name: Check syntax and run regression tests
+      - run: npm ci --ignore-scripts
+      - name: Verify distribution, syntax and runtime behavior
         run: npm run validate
+      - name: Build Chromium extension
+        if: matrix.node == 24 && github.event_name == 'push'
+        run: npm run build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: matrix.node == 24 && github.event_name == 'push'
+        with:
+          name: APS-chromium
+          path: dist/extension/
+          if-no-files-found: error
+          retention-days: 30

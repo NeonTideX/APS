@@ -1,17 +1,9 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
-const path = require('node:path');
 const { test } = require('node:test');
-const vm = require('node:vm');
+const { createRuntime } = require('../scripts/runtime-fixture.cjs');
 
-const source = readFileSync(path.resolve(__dirname, '..', process.env.APS_TEST_SOURCE || 'APS.user.js'), 'utf8');
-function section(start, end) {
-    const a = source.indexOf(start), b = source.indexOf(end, a);
-    assert.ok(a >= 0 && b > a, `Missing source section: ${start}`);
-    return source.slice(a, b);
-}
 const settle = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
     let resolve, reject;
@@ -21,7 +13,7 @@ function deferred() {
 function mediaInstance() {
     return {
         media: { isConnected: true, paused: true, error: null, muted: false, currentSrc: 'test.mp4' },
-        state: 'paused-auto', userPaused: false, metrics: { recoverCount: 0 },
+        state: 'paused_auto', score: 1, userPaused: false, metrics: { recoverCount: 0 },
         ac: new AbortController()
     };
 }
@@ -29,56 +21,24 @@ function mediaInstance() {
 function loadRuntime() {
     let now = 1000, id = 0, visible = true;
     const timers = new Map(), frames = new Map(), transitions = [];
-    const logger = { debug() {}, warn() {}, error() {}, trace() {}, log() {}, info() {} };
-    logger.scope = () => logger;
-    let runtime;
-    const context = {
-        AbortController, structuredClone, queueMicrotask,
-        Clock: { wall: () => now, mono: () => now },
+    const runtime = createRuntime({
         setTimeout(fn, delay) { const key = ++id; timers.set(key, { fn, at: now + delay }); return key; },
         clearTimeout(key) { timers.delete(key); },
         requestAnimationFrame(fn) { const key = ++id; frames.set(key, fn); return key; },
         cancelAnimationFrame(key) { frames.delete(key); },
-        Logger: logger, GlobalResources: { add() {} },
-        APS: { destroyed: false, lifecycle: 'ready' },
-        APS_LIFECYCLE: { RECOVERING: 'recovering', READY: 'ready' },
-        RuntimeState: { errors: 0, circuitOpen: false }, PerfState: { fps: 60, cpuLoad: 0 },
-        ServiceContainer: { get: name => name === 'scheduler' ? runtime?.Scheduler : runtime?.RecoveryDispatcher },
-        MediaStore: { getActive: () => null },
-        MEDIA_STATE: { DESTROYED: 'destroyed', PAUSED_AUTO: 'paused-auto', RECOVERING: 'recovering', PLAYING: 'playing', VERIFIED: 'verified' },
-        StateMachine: { transition: (ins, state, reason) => { transitions.push({ state, reason }); ins.state = state; } },
-        REASONS: { RECOVERY_TIMEOUT: 'recovery-timeout', RECOVERY_SUCCESS: 'recovery-success' },
-        APS_EVENTS: {}, EventBus: { emit() {} },
-        Telemetry: { recordRecoveryTime() {}, push() {}, perfMetrics: {} },
-        LearningEngine: { record() {}, recordStrategy() {}, shouldRecover: () => true },
-        PluginLifecycle: { notifyResume() {} }, IntentEngine: { adjust() {} },
-        location: { hostname: 'example.test' }, navigator: { onLine: true },
-        FailureClassifier: { classify: () => null },
-        RecoveryPlanner: { plan: () => ({ delay: 0 }) },
-        RecoveryStrategyRegistry: { chain: () => [] }
+    });
+    runtime.Clock.mono = runtime.Clock.wall = () => now;
+    runtime.APS.lifecycle = 'ready';
+    runtime.ServiceContainer.register('scheduler', runtime.Scheduler);
+    runtime.StateMachine.transition = (ins, state, reason) => {
+        transitions.push({ state, reason });
+        ins.state = state;
     };
-    const code = [
-        section('class APSError extends', 'const REASONS ='),
-        section('const CONST =', 'function clamp('),
-        section('class CancellationToken {', 'const SafeRegex ='),
-        section('const TIMING =', 'const Assert ='),
-        section('class RingHistory {', 'const ServiceContainer ='),
-        section('const LIMITS =', 'function getConfig()'),
-        'function getConfig() { return ConfigStore.get(); }',
-        section('const CircuitBreaker =', 'const Native ='),
-        section('const Native =', 'const EVENT_PRIORITY ='),
-        section('const Scheduler =', 'const MEDIA_STATE ='),
-        section('const RecoveryThrottle =', 'function createMediaInstance('),
-        section('const RecoveryReason =', 'const FailureClassifier ='),
-        section('async function tryPlay(', 'const RecoveryPlanner ='),
-        section('const RetryStrategy =', 'function recoverActive()'),
-        section('const RecoveryEngine =', 'const Watchdog ='),
-        '({ CancellationToken, Scheduler, CircuitBreaker, RecoveryDispatcher, RecoveryEngine, RecoveryBudget, ConfigStore, Utils, Native, STRATEGY_DEFINITIONS, enqueueRecovery })'
-    ].join('\n');
-    runtime = vm.runInNewContext(code, context, { timeout: 1000 });
+    runtime.RecoveryPlanner.plan = () => ({ delay: 0 });
+    runtime.LearningEngine.record = () => {};
     runtime.Utils.visible = () => visible;
-    return { ...runtime, context, timers, frames, transitions,
-        setVisible(value) { visible = value; },
+    return { ...runtime, timers, frames, transitions,
+        setVisible(value) { visible = value; runtime.Scheduler.onVisibilityChange(value); },
         frame() { const pending = [...frames.values()]; frames.clear(); pending.forEach(fn => fn(now)); },
         advance(ms) {
             now += ms;
@@ -95,9 +55,11 @@ test('scheduler restarts after pause and after a background-to-foreground transi
     h.Scheduler.pause();
     assert.equal(h.frames.size, 0);
     h.Scheduler.resume();
-    assert.equal(h.frames.size, 1);
+    assert.equal(h.frames.size + h.timers.size, 1);
     h.advance(100); h.frame();
     assert.equal(calls, 1);
+    assert.equal(h.frames.size, 0);
+    assert.equal(h.timers.size, 1);
     h.setVisible(false); h.frame();
     assert.equal(h.frames.size, 0);
     assert.equal(h.timers.size, 1);
@@ -210,8 +172,8 @@ test('recovery timeout releases its dispatcher slot even if the executor never s
     const h = loadRuntime(), ins = mediaInstance();
     h.ConfigStore.patch({ recovery: { timeout: 20, recoveringTimeout: 30 } });
     h.RecoveryEngine._prepareRecovery = () => true;
-    h.context.SitePluginRegistry = { config: { retry: 3 } };
-    h.context.RecoveryStrategyRegistry.chain = () => [
+    h.SitePluginRegistry._active = { config: { retry: 3 } };
+    h.RecoveryStrategyRegistry.chain = () => [
         { name: 'hung-player', fn: () => new Promise(() => {}) }
     ];
     h.RecoveryDispatcher._executor = (instance, reason) => h.RecoveryEngine.recover(instance, reason);
@@ -260,7 +222,7 @@ test('cancelling an unfinished strategy prevents later strategies and ignores it
     assert.equal(await pending, null);
     first.resolve(true); await settle();
     assert.equal(laterCalls, 0);
-    assert.equal(h.context.RuntimeState.errors, 0);
+    assert.equal(h.RuntimeState.errors, 0);
 });
 
 test('strategies stop after verified playback and after a deliberate pause', async () => {
@@ -340,4 +302,30 @@ test('a late result from a cancelled attempt cannot clear a newer recovery', asy
     assert.equal(await next, false);
     assert.equal(ins.recovering, false);
     assert.equal(h.timers.size, 0);
+});
+
+test('a user pause during recovery cancels the player and any pending retry', async () => {
+    const h = createRuntime({ setTimeout, clearTimeout });
+    const ins = mediaInstance();
+    ins.state = h.MEDIA_STATE.RECOVERING;
+    h.RecoveryEngine._doRecover = () => new Promise(() => {});
+    const attempt = h.RecoveryEngine.recover(ins);
+    h.RecoveryDispatcher.schedulePause(ins);
+    h.StateMachine.transition(ins, h.MEDIA_STATE.PAUSED_USER, 'user');
+    assert.equal(await attempt, false);
+    assert.equal(ins.userPaused, true);
+    assert.equal(ins.recovering, false);
+    assert.equal(h.RecoveryDispatcher._delays.size, 0);
+});
+
+test('a resumed player cannot be restarted by a stale pause timer', async () => {
+    const h = loadRuntime(), ins = mediaInstance();
+    let calls = 0;
+    h.RecoveryDispatcher._executor = () => { calls++; };
+    h.RecoveryDispatcher.schedulePause(ins);
+    ins.media.paused = false;
+    h.advance(1000);
+    await settle();
+    assert.equal(calls, 0);
+    assert.equal(h.RecoveryBudget._totalAttempts, 0);
 });

@@ -1,40 +1,30 @@
-# Contributing
+# Contributing to AntiPause Suite
 
-APS is maintained as a standalone userscript. Keep changes focused, preserve deliberate user pauses, and avoid adding runtime dependencies unless a concrete playback requirement needs them.
+Preserve deliberate pauses and keep the extension and userscript on the same runtime. Write code, documentation and commit messages in English.
 
-## Development
+## Local workflow
 
-Use Node.js 22 or newer. Edit `APS.user.js` directly; no package installation or build step is needed. Keep code, comments, documentation, and commit messages in English.
+Use Node.js 22 or newer. Install the locked build tools with `npm ci --ignore-scripts`. Edit the ES modules in [src](./src/) and run `npm run build` followed by `npm run validate`. Commit the regenerated `APS.user.js` with its sources. Keep `dist/` local.
 
-Run `npm run validate` for JavaScript changes. Add regression coverage for fixes to runtime behavior, using the existing Node.js test runner and source-section harnesses in `test/`. Do not add tests that merely duplicate the implementation.
+| Area | Start here |
+| --- | --- |
+| Startup, configuration and teardown | [startup](./src/startup.js), [config](./src/config.js), [lifecycle](./src/lifecycle.js), [scope](./src/scope.js) |
+| Runtime primitives and events | [core](./src/core.js), [runtime](./src/runtime.js), [events](./src/events.js) |
+| Media discovery and intent | [discovery](./src/discovery.js), [playback](./src/playback.js), [state](./src/state.js), [scoring](./src/scoring.js) |
+| Scheduling and recovery | [scheduler](./src/scheduler.js), [dispatch](./src/dispatch.js), [recovery](./src/recovery.js), [strategies](./src/strategies.js) |
+| Browser and player integration | [bridge](./src/bridge.js), [background](./src/background.js), [adapters](./src/adapters.js), [streams](./src/streams.js), [watchdog](./src/watchdog.js) |
+| Learning and diagnostics | [learning](./src/learning.js), [console](./src/console.js), [monitoring](./src/monitoring.js), [telemetry](./src/telemetry.js) |
 
-For browser-facing changes, test the affected behavior with a userscript manager on a reproducible page. Include deliberate pause/resume, unexpected pause recovery, and background/foreground transitions when relevant. Report the browser and manager versions and any untested cases. Automated tests do not certify site compatibility.
+Keep module initialization free of browser side effects until `boot()`. Use the page scope for global listeners and the instance abort signal for player listeners. Give asynchronous recovery operations a cancellation path and release resources even if the player never replies. Preserve the console API and storage keys or document a migration.
 
-CI runs syntax checks and regression tests on Node.js 22 and 24 for the source, tests, package metadata, repository configuration, and Markdown files selected by the workflow. GitHub Actions dependencies are pinned and checked monthly by Dependabot.
+## Validation
 
-## Pull requests and reports
+The [test fixture](./scripts/runtime-fixture.cjs) bundles actual module exports and creates an isolated runtime per case. Add a small regression case for behavior changes. For browser-facing changes, exercise the affected path with a reproducible page. Identify the browser, installation format and any untested cases in the report.
 
-Use the issue forms for bugs and feature requests. Include reproduction steps rather than only screenshots. Remove private media URLs, credentials, and unrelated page data from diagnostics.
+CI checks the generated userscript and runtime on Node.js 22 and 24. Successful main-branch push builds provide the unpacked extension as an artifact. Build tools and GitHub Actions are pinned.
 
-Explain the problem, the resulting behavior, and relevant validation in a pull request. Preserve the console API and storage keys unless the change includes an explicit migration. Document user-visible behavior changes in `CHANGELOG.md`.
+## Reports and releases
 
-Report vulnerabilities using the private channel described in [SECURITY.md](./SECURITY.md).
+Use the [issue forms](https://github.com/NeonTideX/APS/issues/new/choose). Include reproduction steps and redacted diagnostics. Report vulnerabilities through [SECURITY.md](./SECURITY.md). Record user-visible changes in the [changelog](./CHANGELOG.md) and follow [RELEASING.md](./RELEASING.md) for publication.
 
-## Releases
-
-The current release is V1 (`1.0.0`), tagged `v1.0.0`. Keep userscript metadata, runtime metadata, package metadata, release notes, and download assets consistent.
-
-For a future runtime release:
-
-1. Update the userscript metadata, runtime version, and `package.json` together.
-2. Add one dated changelog entry summarizing the release and update version references in the README.
-3. Run `npm run validate`, complete relevant browser checks, and wait for CI on the release commit.
-4. Create an annotated `vX.Y.Z` tag on that commit and push it.
-5. Publish a GitHub Release for that tag with English notes and attach the exact `APS.user.js` and `LICENSE` files from the tagged commit.
-6. Update the README installation link to the published asset.
-
-An existing V1 release may be refreshed by an explicit maintainer decision. In that case, update its tag, notes, all download assets, and checksums together; do not leave attachments from the previous build. Document that users must manually reinstall a refreshed file when its version number is unchanged. See [RELEASING.md](./RELEASING.md) for the complete publication process. GitHub automatically provides source archives; no npm publication is required.
-
-Contributions are distributed under the project's GPL-3.0-or-later license.
-
-See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for community expectations and [RELEASING.md](RELEASING.md) for release commands.
+Contributions are distributed under [GPL-3.0-or-later](./LICENSE). Follow the [code of conduct](./CODE_OF_CONDUCT.md).

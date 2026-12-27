@@ -1,15 +1,22 @@
 # Release checklist
 
-APS is distributed through GitHub Releases. The installable userscript is also its complete runtime source.
+APS ships a Chromium Manifest V3 extension and a standalone userscript. Both come from one tagged commit and use the version in [package.json](./package.json).
 
-1. Use AntiPause Suite as the project name and V1 as the release designation. Synchronize the machine-readable version, currently 1.0.0, in userscript metadata, runtime code, and package.json.
-2. Consolidate the current V1 changes into its dated CHANGELOG.md entry and keep the README installation link pointed at the release asset.
-3. Run npm run validate and relevant manual browser checks. Wait for CI on the exact release commit.
-4. Create an annotated v1.0.0 tag on the exact release commit. When explicitly refreshing the existing V1 release, update the tag using a lease against its previously observed remote object so concurrent changes are not overwritten.
-5. The Prepare release artifacts workflow validates the tag and packages APS.user.js, LICENSE, README.md, CHANGELOG.md, and SHA256SUMS.
-6. Publish or refresh the AntiPause Suite V1 GitHub Release with English notes and all five assets. Replace prior attachments when refreshing; do not retain assets from the previous build. GitHub supplies the corresponding source archives automatically.
-7. Download the uploaded files and compare them with SHA256SUMS.
+1. Set the intended version in `package.json` and the lockfile. Update the [changelog](./CHANGELOG.md) with a dated release entry. Keep the product heading and userscript identity stable.
+2. Run `npm ci --ignore-scripts`, `npm run build` and `npm run validate`. Commit the generated `APS.user.js` with the sources. The extension is generated in `dist/extension/`.
+3. Check both installations independently. Cover deliberate pause, unexpected pause, foreground return and shutdown. Record the browser versions and any limitations.
+4. Wait for CI on the intended commit. Create an annotated tag matching `vX.Y.Z` and push that tag. Use a new version for an update so existing installations can distinguish it.
+5. The [artifact workflow](./.github/workflows/release.yml) validates the tag, rebuilds both formats and prepares the six files below. Download its artifact and extract the outer archive.
+6. Run `sha256sum -c SHA256SUMS` in the extracted directory. Check that the extension ZIP contains `manifest.json` and `aps.js` at its root.
+7. Publish a GitHub Release for that tag with English notes and all six files. Verify the uploaded files against the checksums. GitHub provides source archives separately.
 
-Refreshing an existing release requires an explicit maintainer decision. Its tag, release notes, script, documentation assets, and checksums must describe the same commit. If the machine-readable version is unchanged, tell users to import the refreshed userscript manually because version-based update checks may not detect it.
+| Asset | Purpose |
+| --- | --- |
+| `APS-chromium.zip` | Extract and use Load unpacked in a Chromium browser. |
+| `APS.user.js` | Import into a page-context userscript manager. |
+| `LICENSE` | GPL license text. |
+| `README.md` | Installation and configuration guide. |
+| `CHANGELOG.md` | Version history. |
+| `SHA256SUMS` | Digests of the other five assets. |
 
-Automated tests cover controlled regression cases. Record manual browser coverage separately instead of treating the test suite as proof of universal site compatibility.
+A push to `main` prepares a CI artifact. Publishing a release or replacing an existing tag is a separate maintainer action. The npm package is private.

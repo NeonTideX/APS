@@ -1,8 +1,8 @@
 {
   "name": "antipause-suite",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "A browser userscript for recovering unexpected media pauses.",
+  "description": "Playback monitoring and recovery for HTML media, distributed as a Chromium extension and a userscript.",
   "license": "GPL-3.0-or-later",
   "repository": {
     "type": "git",
@@ -13,11 +13,16 @@
     "url": "https://github.com/NeonTideX/APS/issues"
   },
   "scripts": {
-    "check": "node --check APS.user.js",
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/build.mjs --check && node --check APS.user.js",
     "test": "node --test",
     "validate": "npm run check && npm test"
   },
   "engines": {
     "node": ">=22"
-  }
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  },
+  "type": "module"
 }

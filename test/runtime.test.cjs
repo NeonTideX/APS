@@ -1,20 +1,11 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
-const path = require('node:path');
 const { test } = require('node:test');
-const vm = require('node:vm');
-const source = readFileSync(path.resolve(__dirname, '..', process.env.APS_TEST_SOURCE || 'APS.user.js'), 'utf8');
-function section(start, end) {
-    const a = source.indexOf(start), b = source.indexOf(end, a);
-    assert.ok(a >= 0 && b > a);
-    return source.slice(a, b);
-}
-const ringSource = section('class RingHistory {', 'const ServiceContainer =');
+const { createRuntime } = require('../scripts/runtime-fixture.cjs');
 
 test('history reads preserve insertion order before and after wrapping', () => {
-    const RingHistory = vm.runInNewContext(ringSource + '\nRingHistory');
+    const { RingHistory } = createRuntime();
     const ring = new RingHistory(3);
     for (const [value, expected] of [[1, [1]], [2, [1, 2]], [3, [1, 2, 3]], [4, [2, 3, 4]]]) {
         ring.push(value);
@@ -45,19 +36,15 @@ function loadBreaker() {
     const timers = new Map();
     let id = 0, paused = false;
     const scheduler = { pause() { paused = true; }, resume() { paused = false; } };
-    const context = {
-        CONST: { CB_ERROR_RING_SIZE: 100, HALF_OPEN_MAX_PROBES: 3 },
-        RuntimeState: { circuitOpen: false },
-        Clock: { wall: () => 1000 },
-        getConfig: () => ({ circuitBreaker: { maxErrors: 2, windowMs: 1000, cooldownMs: 100 } }),
-        APS: { lifecycle: 'ready', destroyed: false },
-        APS_LIFECYCLE: { RECOVERING: 'recovering', READY: 'ready' },
-        Logger: { error() {}, log() {}, warn() {} },
-        ServiceContainer: { get: () => scheduler },
+    const context = createRuntime({
         setTimeout(fn) { timers.set(++id, fn); return id; },
         clearTimeout(key) { timers.delete(key); }
-    };
-    const breaker = vm.runInNewContext(ringSource + section('const CircuitBreaker =', 'const Native =') + '\nCircuitBreaker', context);
+    });
+    context.Clock.wall = () => 1000;
+    context.ServiceContainer.register('scheduler', scheduler);
+    context.ConfigStore.patch({ circuitBreaker: { maxErrors: 2, windowMs: 1000, cooldownMs: 100 } });
+    context.APS.lifecycle = 'ready';
+    const breaker = context.CircuitBreaker;
     return { breaker, context, get paused() { return paused; },
         tick() { const pending = [...timers.values()]; timers.clear(); pending.forEach(fn => fn()); },
         get pending() { return timers.size; } };
@@ -112,8 +99,7 @@ test('shadow observers disconnect once and can be registered again after reset',
         observe(root) { this.root = root; }
         disconnect() { disconnected.push(this.root); }
     }
-    const source = section('const ShadowObserver =', 'const Discovery =');
-    const observer = vm.runInNewContext(source + '\nShadowObserver', { MutationObserver });
+    const { ShadowObserver: observer } = createRuntime({ MutationObserver });
     const first = { name: 'first' }, second = { name: 'second' };
     observer.observe(first);
     observer.observe(second);
@@ -131,11 +117,12 @@ test('shadow observers disconnect once and can be registered again after reset',
 test('cached navigation preserves runtime and later permanent navigation destroys it', () => {
     const listeners = new Map();
     let destroyed = 0;
-    const code = section('GlobalResources.add(() => Lifecycle.destroy());', '\nboot();');
-    vm.runInNewContext(code, {
-        GlobalResources: { add() {} }, Lifecycle: { destroy() { destroyed++; } },
-        window: { addEventListener(type, fn, options) { listeners.set(type, { fn, options }); } }
-    });
+    const window = { addEventListener(type, fn, options) { listeners.set(type, { fn, options }); } };
+    window.top = window;
+    const runtime = createRuntime({ window, document: { documentElement: {}, addEventListener() {} } });
+    runtime.APS.started = true;
+    runtime.Lifecycle.destroy = () => { destroyed++; };
+    runtime.boot();
     const emit = persisted => {
         const listener = listeners.get('pagehide');
         if (listener) {
@@ -150,9 +137,7 @@ test('cached navigation preserves runtime and later permanent navigation destroy
 });
 
 test('recovery safely ignores missing instances', async () => {
-    const engine = vm.runInNewContext(section('const RecoveryEngine =', 'const Watchdog =') + '\nRecoveryEngine', {
-        RecoveryReason: { UNKNOWN: 'unknown' }
-    });
+    const { RecoveryEngine: engine } = createRuntime();
     assert.equal(await engine.recover(null), false);
     assert.equal(await engine.recover(undefined), false);
 });

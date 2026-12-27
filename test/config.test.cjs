@@ -1,31 +1,8 @@
 'use strict';
 
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
-const path = require('node:path');
 const { test } = require('node:test');
-const vm = require('node:vm');
-
-const scriptPath = path.resolve(__dirname, '..', process.env.APS_TEST_SOURCE || 'APS.user.js');
-const source = readFileSync(scriptPath, 'utf8');
-
-// Evaluate the actual configuration code without starting browser services.
-function section(start, end) {
-    const first = source.indexOf(start);
-    const last = source.indexOf(end, first);
-    assert.ok(first >= 0 && last > first, `Missing source section: ${start}`);
-    return source.slice(first, last);
-}
-
-function loadConfig() {
-    const code = [
-        section('const CONST =', 'function clamp('),
-        section('const LIMITS =', 'function getConfig()'),
-        section('const ConfigValidator =', 'const CONFIG_PERSIST_KEY ='),
-        '({ ConfigStore, ConfigValidator, DEFAULTS })'
-    ].join('\n');
-    return vm.runInNewContext(code, { structuredClone }, { timeout: 1000 });
-}
+const { createRuntime: loadConfig } = require('../scripts/runtime-fixture.cjs');
 
 test('default configuration passes validation, including array settings', () => {
     const { ConfigValidator, DEFAULTS } = loadConfig();
@@ -93,6 +70,8 @@ test('caller mutations cannot change stored configuration', () => {
 test('invalid scalar settings remain rejected', () => {
     const { ConfigValidator } = loadConfig();
     for (const patch of [
+        { scanner: { chunk: 0 } },
+        { scanner: { gcInterval: -1 } },
         { recovery: { retry: 0 } },
         { recovery: { timeout: NaN } },
         { antiDetect: { stealth: 'unknown' } },
