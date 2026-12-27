@@ -1,4 +1,5 @@
-import { MediaSessionAdapter, PluginLifecycle } from './adapters.js';
+import { MediaSessionAdapter, OverlayCleaner } from './controls.js';
+import { PluginLifecycle } from './adapters.js';
 import { BackgroundShield, WakeLockManager } from './background.js';
 import { PageBridge } from './bridge.js';
 import { getConfig } from './config.js';
@@ -13,7 +14,6 @@ import { Scheduler } from './scheduler.js';
 import { PageScope } from './scope.js';
 import { IntentEngine, ScoringPipeline } from './scoring.js';
 import { PauseAnalyzer, StateMachine } from './state.js';
-import { EMEGuard, MSEMonitor } from './streams.js';
 import { Telemetry } from './telemetry.js';
 
 export const Lifecycle = {
@@ -37,11 +37,10 @@ export const Lifecycle = {
         release('background', () => BackgroundShield.stop());
         release('wake lock', () => WakeLockManager.stop());
         release('media session', () => MediaSessionAdapter.update(null));
+        release('overlays', () => OverlayCleaner.restore());
         release('learning', () => LearningEngine.flush());
         release('plugins', () => PluginLifecycle.disposeAll());
         release('modules', () => ModuleRegistry.disposeAll());
-        release('EME', () => EMEGuard.unpatch());
-        release('MSE', () => MSEMonitor.uninstall());
         release('bridge', () => PageBridge.destroy());
 
         for (const { media } of MediaStore.list()) {

@@ -15,6 +15,22 @@
       "run_at": "document_start",
       "world": "MAIN",
       "all_frames": false
+    },
+    {
+      "matches": [
+        "http://*/*",
+        "https://*/*"
+      ],
+      "js": [
+        "relay.js"
+      ],
+      "run_at": "document_start",
+      "world": "ISOLATED",
+      "all_frames": false
     }
-  ]
+  ],
+  "action": {
+    "default_title": "AntiPause Suite",
+    "default_popup": "popup.html"
+  }
 }

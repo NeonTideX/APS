@@ -1,11 +1,11 @@
 import { PluginLifecycle } from './adapters.js';
 import { getConfig } from './config.js';
-import { APS, Clock, MEDIA_STATE, REASONS, THRESHOLDS, TIMING } from './core.js';
-import { RecoveryDispatcher, RecoveryReason, enqueueRecovery } from './dispatch.js';
+import { APS, Clock, THRESHOLDS, TIMING } from './core.js';
+import { RecoveryDispatcher } from './dispatch.js';
 import { MediaStore } from './events.js';
 import { Logger, Native } from './runtime.js';
-import { PageScope, patchProperty } from './scope.js';
-import { PauseAnalyzer, StateMachine, UserIntent } from './state.js';
+import { patchProperty } from './scope.js';
+import { PauseAnalyzer, UserIntent } from './state.js';
 import { Telemetry } from './telemetry.js';
 
 // Both distributions execute in the page world. Keep references to actual
@@ -20,9 +20,12 @@ export const PageBridge = {
     install() {
         const { bridge, shield } = getConfig();
         if (!bridge.enabled || this.injected) return;
-        const track = (type, cause) => PageScope.listen(document, type, () => {
+        const controller = new AbortController();
+        this._restore.push(() => controller.abort());
+        this.degraded = false;
+        const track = (type, cause) => document.addEventListener(type, () => {
             this._recent = { cause, time: Clock.mono() };
-        });
+        }, { capture: true, signal: controller.signal });
         for (const type of ['visibilitychange', 'pagehide', 'freeze']) track(type, 'visibility');
         for (const type of ['blur', 'focusout']) track(type, 'focus');
         for (const type of ['pointerdown', 'mousedown', 'touchstart', 'click', 'keydown']) track(type, 'user');
@@ -72,22 +75,23 @@ export const PageBridge = {
         const cause = this.classify(stack);
         const src = media.currentSrc || media.src || '';
         const deliberate = cause === 'user' || (UserIntent.lastMedia === media && UserIntent.recent());
-        if (deliberate) {
-            UserIntent.mark(media);
-            RecoveryDispatcher.cancel(media);
-        } else if (getConfig().recovery.enabled && getConfig().bridge.veto && this._protected.has(media) && !instance.userPaused) {
-            return true;
-        }
         PauseAnalyzer.record({ src, time: media.currentTime, cause, stack });
         UserIntent.extractSource(stack);
         Telemetry.push({ type: 'pause', cause, src });
-        if (!deliberate && PauseAnalyzer.isAuto(cause) && !instance.userPaused) {
-            const decision = PluginLifecycle.notifyPause(instance, cause);
-            if (decision !== 'allow' && decision !== 'veto-only') {
-                StateMachine.transition(instance, MEDIA_STATE.PAUSED_AUTO, REASONS.BRIDGE_PREFIX + cause);
-                enqueueRecovery(instance, RecoveryReason.AUTO_PAUSE);
-            }
+        if (deliberate) {
+            UserIntent.mark(media);
+            RecoveryDispatcher.cancel(media);
+            return false;
         }
+        if (!getConfig().recovery.enabled || instance.userPaused || !PauseAnalyzer.isAuto(cause)) return false;
+        const decision = PluginLifecycle.notifyPause(instance, cause);
+        if (decision === 'allow') {
+            instance._allowPause = true;
+            return false;
+        }
+        if (getConfig().bridge.veto && this._protected.has(media) && decision !== 'recover') return true;
+        // The native pause event owns state changes and delayed recovery.
+        instance._allowPause = decision === 'veto-only';
         return false;
     },
 
@@ -100,5 +104,6 @@ export const PageBridge = {
         }
         this._restore.length = 0;
         this.injected = false;
+        this._recent = { cause: '', time: -Infinity };
     }
 };

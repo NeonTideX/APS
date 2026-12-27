@@ -105,11 +105,35 @@ export const IntentEngine = {
         this._dirty.delete(ins);
     },
 
+    resetMedia(ins) {
+        this.momentum.delete(ins.media);
+        this._styleQueue.delete(ins.media);
+        this._rects.delete(ins.media);
+        this._styleResults.delete(ins.media);
+        this._containerCache.delete(ins.media);
+        ins.score = 0;
+        this.markDirty(ins);
+    },
+
+    restoreWeights() {
+        this.resetWeights();
+        if (!getConfig().intent.adaptiveWeight) return;
+        const saved = LearningEngine.getWeights(location.hostname);
+        if (!saved) return;
+        const keys = Object.keys(this.defaultWeights);
+        if (keys.every(key => Number.isFinite(saved[key]) && saved[key] >= 0)) {
+            const total = keys.reduce((sum, key) => sum + saved[key], 0);
+            if (total > 0) this.setAdaptiveWeights(Object.fromEntries(keys.map(key => [key, saved[key] / total])));
+        }
+    },
+
     recordPlay(ins) { this.momentum.set(ins.media, Clock.wall()); this.markDirty(ins); },
 
     score(ins, cfg) {
         const m = ins.media;
-        if (!m || !m.isConnected) return 0;
+        if (!m?.isConnected || m.ended || ins.state === MEDIA_STATE.DESTROYED ||
+            (m.paused && !ins.recovering && ins.state !== MEDIA_STATE.PAUSED_AUTO &&
+             ins.state !== MEDIA_STATE.PAUSED_USER)) return 0;
         return ScoreFunctions.composite(this.weights, this._factorScores(ins, cfg || getConfig()));
     },
 
@@ -142,7 +166,10 @@ export const IntentEngine = {
         if (cached && cached._ts > Clock.wall() - cfg.limits.containerCacheTtl) {
             return { score: cached.score, provisional: cached.pending };
         }
-        if (cached) this._containerCache.delete(media);
+        if (cached) {
+            this._containerCache.delete(media);
+            this._styleResults.delete(media);
+        }
 
         const styleResult = this._styleResults.get(media);
         if (styleResult) {
@@ -228,7 +255,7 @@ export const IntentEngine = {
 
     adjust(ins, success) {
         const cfg = getConfig();
-        if (!cfg.intent.adaptiveWeight) return;
+        if (!cfg.intent.adaptiveWeight || !cfg.learning.enabled) return;
         const now = Clock.wall();
         if (now - this._lastAdjust < cfg.intent.adaptCooldown) return;
         this._lastAdjust = now;
@@ -290,32 +317,21 @@ export const ScoringPipeline = {
     },
 
     evaluateFull() {
-        const instances = MediaStore.list();
         const cfg = getConfig();
-        let best = null, bestScore = 0;
-
-        for (const ins of instances) {
-            if (ins.state === MEDIA_STATE.DESTROYED || ins.media.ended ||
-                (ins.media.paused && !ins.recovering && ins.state !== MEDIA_STATE.PAUSED_AUTO &&
-                 ins.state !== MEDIA_STATE.PAUSED_USER)) {
-                ins.score = 0;
-                continue;
-            }
-            ins.score = IntentEngine.score(ins, cfg);
-            if (ins.score > bestScore) { bestScore = ins.score; best = ins; }
-        }
-
+        for (const ins of MediaStore.list()) ins.score = IntentEngine.score(ins, cfg);
         IntentEngine._dirty.clear();
-        this._setActive(best, bestScore);
+        this._maybeSwitchActive();
     },
 
     _maybeSwitchActive() {
         const current = MediaStore.getActive();
-        if (!current) { this.evaluateFull(); return; }
-        let best = current, bestScore = current.score;
+        let best = null, bestScore = 0;
         for (const ins of MediaStore.list()) {
             if (ins.state === MEDIA_STATE.DESTROYED || ins.media.ended) continue;
-            if (ins.score > bestScore) { bestScore = ins.score; best = ins; }
+            if (ins.score > bestScore || (ins === current && ins.score === bestScore)) {
+                best = ins;
+                bestScore = ins.score;
+            }
         }
         this._setActive(best, bestScore);
     },

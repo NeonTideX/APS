@@ -1,16 +1,50 @@
-import { getConfig } from './config.js';
-import { APS, APS_EVENTS, CONST, Clock, TIMING } from './core.js';
-import { EventBus, MediaStore } from './events.js';
+import { LIMITS, getConfig } from './config.js';
+import { APS, Clock, TIMING } from './core.js';
+import { MediaStore } from './events.js';
 import { MediaRegistry, isAttached } from './playback.js';
-import { Logger, Utils } from './runtime.js';
-import { PageScope } from './scope.js';
+import { Utils } from './runtime.js';
+import { patchProperty } from './scope.js';
 import { observeUserIntent } from './state.js';
 import { Telemetry } from './telemetry.js';
+
+function capturePlay(event) {
+    // A large document may still be scanning when playback begins.
+    if (Utils.isMedia(event.target) && !MediaStore.get(event.target)) MediaRegistry.add(event.target);
+}
+
+const mutations = { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] };
 
 // Open shadow trees and same-origin documents share the same mutation pipeline.
 export const ShadowObserver = {
     _roots: new Map(),
     _visited: new WeakSet(),
+
+    watchHosts(doc) {
+        if (!getConfig().scanner.shadow) return;
+        // Attaching a shadow tree to an existing host produces no childList
+        // mutation. Observe only open trees and leave detached hosts to insertion.
+        const proto = doc.defaultView?.Element?.prototype;
+        const attach = proto?.attachShadow;
+        if (!attach) return;
+        return Utils.safeSilent(() => patchProperty(proto, 'attachShadow', {
+            writable: true,
+            value: function attachShadow(...args) {
+                const root = Reflect.apply(attach, this, args);
+                if (root.mode === 'open' && this.isConnected && !APS.destroyed) {
+                    Utils.safeSilent(() => {
+                        let depth = 1;
+                        for (let parent = this.getRootNode(); parent.host; parent = parent.host.getRootNode())
+                            depth++;
+                        if (depth <= getConfig().shadow.maxDepth) {
+                            ShadowObserver.observe(root, depth);
+                            if (root.childElementCount) MediaScanner.scan(root, false, depth);
+                        }
+                    });
+                }
+                return root;
+            }
+        })).value;
+    },
 
     isVisited(root) { return this._visited.has(root); },
     invalidateAll() { this._visited = new WeakSet(); },
@@ -19,11 +53,13 @@ export const ShadowObserver = {
         this._visited.add(root);
         if (this._roots.has(root)) return;
         const observer = new MutationObserver(records => DOMObserver.collect(records, depth));
-        observer.observe(root, { childList: true, subtree: true });
+        observer.observe(root, mutations);
+        root.addEventListener?.('play', capturePlay, true);
         this._roots.set(root, observer);
     },
 
     disconnect(root) {
+        root.removeEventListener?.('play', capturePlay, true);
         this._roots.get(root)?.disconnect();
         this._roots.delete(root);
         this._visited.delete(root);
@@ -36,26 +72,13 @@ export const ShadowObserver = {
     },
 
     reset() {
-        for (const observer of this._roots.values()) observer.disconnect();
-        this._roots.clear();
+        for (const root of this._roots.keys()) this.disconnect(root);
         this.invalidateAll();
     }
 };
 
 export const FrameBridge = {
     _frames: new Map(),
-
-    init() {
-        PageScope.listen(window, 'message', event => {
-            if (event.data?.__APS23 !== true || event.data.type !== 'media') return;
-            for (const [frame, entry] of this._frames) {
-                if (entry.origin === event.origin && frame.contentWindow === event.source) {
-                    EventBus.emit(APS_EVENTS.FRAME_MEDIA, event.data);
-                    break;
-                }
-            }
-        });
-    },
 
     observe(frame, force = false) {
         if (!getConfig().scanner.iframe || !isAttached(frame)) return;
@@ -82,28 +105,24 @@ export const FrameBridge = {
         if (doc) {
             if (doc !== previous) {
                 entry.doc = doc;
+                entry.restoreHosts = ShadowObserver.watchHosts(doc);
                 entry.controller = new AbortController();
                 observeUserIntent(doc, entry.controller.signal);
+                doc.addEventListener('play', capturePlay, { capture: true, signal: entry.controller.signal });
                 entry.observer = new MutationObserver(records => DOMObserver.collect(records, 0));
-                entry.observer.observe(doc, { childList: true, subtree: true });
+                entry.observer.observe(doc, mutations);
             }
             MediaScanner.scan(doc, force);
             return;
         }
-        // Never try to inspect a cross-origin document. Keep the optional hello protocol.
-        try {
-            const url = new URL(frame.src, location.href);
-            if (!frame.src || !['https:', 'http:'].includes(url.protocol) ||
-                url.origin.length > CONST.TARGET_ORIGIN_MAX_LEN) return;
-            entry.origin = url.origin;
-            frame.contentWindow?.postMessage({ __APS23: true, type: 'hello' }, entry.origin);
-        } catch (error) { Logger.trace('frame hello', error); }
     },
 
     _disconnectDocument(entry) {
         entry.controller?.abort();
+        Utils.safeSilent(() => entry.restoreHosts?.());
+        entry.restoreHosts = null;
         entry.observer?.disconnect();
-        entry.doc = entry.controller = entry.observer = entry.origin = null;
+        entry.doc = entry.controller = entry.observer = null;
     },
 
     prune(all = false) {
@@ -116,8 +135,8 @@ export const FrameBridge = {
     }
 };
 
-// A scan registers direct matches first. Shadow-host walks resume across slices
-// and count every element visited, including elements without a shadow root.
+// One resumable walk finds media, frames and shadow hosts together. A mutation
+// batch queues all its roots before starting a single time-bounded slice.
 export const MediaScanner = {
     _lastFullScan: -Infinity,
     _roots: new Map(),
@@ -130,13 +149,21 @@ export const MediaScanner = {
         if (!root || APS.destroyed) return;
         const cfg = getConfig();
         if (root === document) {
-            const now = Clock.wall();
+            const now = Clock.mono();
             if (!force && now - this._lastFullScan < cfg.scanner.throttle) return;
             this._lastFullScan = now;
             if (force) ShadowObserver.invalidateAll();
         }
-        this._roots.set(root, { depth, force });
-        if (!this._running && this._timer === null) this._drain();
+        this.queue(root, depth, force);
+        this.drain();
+    },
+
+    queue(root, depth, force = false) {
+        this._roots.set(root, { depth, force: force || !!this._roots.get(root)?.force });
+    },
+
+    drain() {
+        if (!this._running && this._timer === null && this._roots.size) this._drain();
     },
 
     _visit(node, force) {
@@ -151,7 +178,7 @@ export const MediaScanner = {
         const root = host.shadowRoot;
         if (!root || (!force && ShadowObserver.isVisited(root))) return;
         ShadowObserver.observe(root, depth + 1);
-        this._roots.set(root, { depth: depth + 1, force });
+        this.queue(root, depth + 1, force);
     },
 
     _start(root, { depth, force }, cfg) {
@@ -162,13 +189,9 @@ export const MediaScanner = {
         const shadow = cfg.scanner.shadow && depth < cfg.shadow.maxDepth;
         if (shadow) this._shadow(root, depth, force);
         if (!root.childElementCount) return;
-        const selector = cfg.scanner.iframe ? 'video,audio,iframe' : 'video,audio';
-        for (const match of root.querySelectorAll(selector)) this._visit(match, force);
-        if (shadow) {
-            const doc = root.ownerDocument || root;
-            const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-            this._walks.push({ walker, depth, force });
-        }
+        const doc = root.ownerDocument || root;
+        const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+        this._walks.push({ walker, depth, force, shadow });
     },
 
     _drain() {
@@ -185,19 +208,24 @@ export const MediaScanner = {
                     this._roots.delete(root);
                     Utils.safe(() => this._start(root, options, cfg), 'scan root');
                 } else {
-                    const { walker, depth, force } = this._walks.at(-1);
+                    const { walker, depth, force, shadow } = this._walks.at(-1);
                     const node = walker.nextNode();
-                    if (node) this._shadow(node, depth, force);
-                    else this._walks.pop();
+                    if (!node) this._walks.pop();
+                    else {
+                        if (node.localName === 'video' || node.localName === 'audio' || node.localName === 'iframe')
+                            this._visit(node, force);
+                        if (shadow) this._shadow(node, depth, force);
+                    }
                 }
                 nodes++;
+                if (nodes % 32 === 0 && Clock.mono() - started >= LIMITS.SCHEDULER_TICK_BUDGET_MS) break;
             }
             let remaining = cfg.scanner.chunk;
             for (const media of this._media) {
                 this._media.delete(media);
                 if (MediaStore.size >= cfg.filters.maxManaged) { this._media.clear(); break; }
                 Utils.safe(() => MediaRegistry.add(media), 'register media');
-                if (--remaining <= 0) break;
+                if (--remaining <= 0 || Clock.mono() - started >= LIMITS.SCHEDULER_TICK_BUDGET_MS) break;
             }
         } finally {
             this._running = false;
@@ -230,17 +258,26 @@ export const DOMObserver = {
 
     start() {
         if (this._observer) return;
+        this._restoreHosts = ShadowObserver.watchHosts(document);
         this._observer = new MutationObserver(records => this.collect(records, 0));
-        this._observer.observe(document, { childList: true, subtree: true });
+        this._observer.observe(document, mutations);
+        document.addEventListener('play', capturePlay, true);
     },
 
     collect(records, depth) {
         if (APS.destroyed || this._overflow) return;
         for (const record of records) {
+            if (record.type === 'attributes') {
+                const node = record.target.localName === 'source' ? record.target.parentElement : record.target;
+                if (Utils.isMedia(node) && !MediaStore.get(node)) this._added.set(node, depth);
+                continue;
+            }
             if (record.removedNodes.length) this._removed = true;
             for (const node of record.addedNodes) {
                 if (node.nodeType !== 1) continue;
-                this._added.set(node, depth);
+                if (node.localName === 'source' && Utils.isMedia(node.parentElement))
+                    this._added.set(node.parentElement, depth);
+                else this._added.set(node, depth);
                 if (this._added.size >= TIMING.DOM_OBSERVER_QUEUE_MAX) {
                     this._added.clear();
                     this._overflow = true;
@@ -251,6 +288,15 @@ export const DOMObserver = {
         }
         if (this._timer !== null || !(this._removed || this._added.size || this._overflow)) return;
         this._timer = setTimeout(() => this.flush(), Utils.visible() ? 0 : TIMING.DOM_OBSERVER_BG_DELAY);
+    },
+
+    reconfigure() {
+        this.stop();
+        for (const { media } of MediaStore.list()) {
+            if ((!getConfig().scanner.iframe && media.ownerDocument !== document) ||
+                (!getConfig().scanner.shadow && media.getRootNode()?.host)) MediaRegistry.remove(media);
+        }
+        this.start();
     },
 
     prune() {
@@ -269,8 +315,9 @@ export const DOMObserver = {
             if (!isAttached(node)) continue;
             let parent = node.parentElement;
             while (parent && !this._added.has(parent)) parent = parent.parentElement;
-            if (!parent) MediaScanner.scan(node, false, depth);
+            if (!parent) MediaScanner.queue(node, depth);
         }
+        MediaScanner.drain();
         this._added.clear();
         this._removed = this._overflow = false;
     },
@@ -278,7 +325,10 @@ export const DOMObserver = {
     stop() {
         clearTimeout(this._timer);
         this._timer = null;
+        if (this._observer) document.removeEventListener('play', capturePlay, true);
         this._observer?.disconnect();
+        Utils.safeSilent(() => this._restoreHosts?.());
+        this._restoreHosts = null;
         this._observer = null;
         this._added.clear();
         this._removed = this._overflow = false;

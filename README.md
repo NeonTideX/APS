@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/NeonTideX/APS)](https://github.com/NeonTideX/APS/releases/latest)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](./LICENSE)
 
-AntiPause Suite (APS) monitors HTML audio and video. When playback stops unexpectedly, APS checks recent input and playback progress before trying to resume. A deliberate pause cancels pending recovery. Both installation formats run the same code.
+AntiPause Suite (APS) monitors HTML audio and video. When playback stops unexpectedly, APS checks recent input and playback progress before trying to resume. A deliberate pause cancels pending recovery. The Chromium extension and userscript share one playback engine.
 
 ## Install
 
@@ -19,14 +19,20 @@ GitHub may require sign-in for CI artifacts. You can also [build the extension l
 
 The extension runs at document start in the main world of HTTP and HTTPS tabs. It has no background service worker or extra extension API permissions. Use the browser's site access controls or your userscript manager's exclusions to restrict it to specific sites.
 
+## Use the extension
+
+Pin **AntiPause Suite** and open its toolbar panel on a media page. The panel shows how many players APS found and how many are playing. **Automatic recovery** applies to the current document until reload. Switching it off cancels queued and running attempts. **Rescan page** requests a fresh walk of accessible players. Large pages may take several slices to finish.
+
+If the panel says **Unavailable**, check site access and reload the tab. Browser settings pages and other restricted documents cannot run the content scripts. For the userscript, use the [console controls](#inspect-a-tab).
+
 ## How recovery works
 
-1. APS tracks audio and video in the document, open shadow roots and accessible frames. It keeps an element's state when a player moves it between containers.
+1. APS tracks audio and video in the document, open shadow roots and accessible frames. Moving an element preserves its state. Changing tracks resets its pause history, recovery attempts and buffer samples.
 2. Media events, recent input and playback history distinguish intentional pauses from likely interruptions. A watchdog checks progress and buffer levels.
-3. The dispatcher combines duplicate requests. Up to three players can recover at once. Each player runs one strategy at a time and verifies playback before accepting success.
+3. The dispatcher checks connectivity, intent and recent outcomes before spending a recovery slot. It combines duplicates and runs at most three players concurrently. Each player tries one strategy at a time. Stall recovery checks whether playback time advanced.
 4. A user pause, removal, shutdown or disabled recovery cancels pending work. The shorter of `recovery.timeout` and `recovery.recoveringTimeout` bounds an attempt, including waits on a player promise. APS cannot undo a native operation the browser already started.
 
-The scheduler sleeps until work is due, aligns foreground work with animation frames and uses timers while hidden. Returning from a cached navigation preserves the running instance.
+The scheduler runs discovery and cleanup while the page is idle. Playback activates progress checks and optional background services. Throttled requests share a single retry timer. Returning from a cached navigation preserves the running instance and skips duplicate catch-up work.
 
 ## Configuration
 
@@ -43,7 +49,7 @@ aps.configure({ recovery: { retry: 3, interval: 5000 } });
 aps.configure({ background: { silentAudio: false } }, { persist: true });
 ```
 
-A successful update returns `{ ok: true }`. Invalid keys, types and out-of-range values return `{ ok: false, errors: [...] }`. Arrays replace previous arrays. If persistence fails, the response reports the storage error and the in-memory change remains active. Reload after persisting changes to background services, page hooks or strategy registration.
+A successful update returns `{ ok: true }`. Invalid keys, types and out-of-range values return `{ ok: false, errors: [...] }`. Arrays replace previous arrays. If persistence fails, the response reports the storage error and the in-memory change remains active. Changes to filters, background services, page hooks and strategy registration take effect on the page. Stealth settings are read at startup.
 
 | Option | Default | Effect |
 | --- | --- | --- |
@@ -53,14 +59,28 @@ A successful update returns `{ ok: true }`. Invalid keys, types and out-of-range
 | `recovery.timeout` | `15000` | Overall deadline in milliseconds. |
 | `filters.maxManaged` | `15` | Maximum number of managed elements. |
 | `scanner.chunk` | `100` | Media candidates processed per batch. |
-| `scanner.maxNodes` | `1000` | Work limit per slice of a shadow-host walk. |
+| `scanner.maxNodes` | `1000` | Maximum nodes per scan slice. A time budget can end a slice earlier. |
 | `shield.stopPropagation` | `'passive'` | Aggressive mode can interfere with site event handlers. |
 | `background.silentAudio` | `true` | Allow a low-gain audio context where supported. |
 | `telemetry.enabled` | `false` | Enable local event samples. |
 
 See [all defaults and validation rules](./src/config.js). Filters test regular expressions against media URLs and CSS selectors against media elements. They do not filter the page hostname.
 
-`recovery.strategyChain` seeds registration with `adapter`, `drm`, `seek`, `muted` and `native`. Other built-in strategies remain eligible at lower priority. Custom strategies may accept `(instance, reason, token)`. Use `token.signal`, `token.throwIfCancel()` or `token.run(() => promise)` to cooperate with cancellation.
+`recovery.strategyChain` seeds registration with `adapter`, `drm`, `seek`, `muted` and `native`. Other basic strategies remain eligible at lower priority. By default, buffer repair, stream refresh, player delegation and source reload are reserved for escalation after the configured retry count. Source reload requires a direct URL and skips Media Source Extensions and stream objects. Custom strategies may accept `(instance, reason, token)`. Use `token.signal`, `token.throwIfCancel()` or `token.run(() => promise)` to cooperate with cancellation.
+
+### Site rules
+
+A rule can match the hostname and path and override the recovery interval, retry count or playback-rate guard. Imports validate the entire batch before storing it. A dry run leaves the current rules and storage unchanged.
+
+```js
+const rules = JSON.stringify([{
+    name: 'Example player',
+    match: '^video[.]example[.]org/',
+    config: { interval: 4000, retry: 2, protectRate: true }
+}]);
+await window.__APS23.rules.import(rules, { dryRun: true });
+// Omit dryRun to apply and save the complete batch.
+```
 
 ## Inspect a tab
 
@@ -78,13 +98,13 @@ If playback behaves unexpectedly, stop APS on the tab, compare the behavior and 
 ## Storage and limitations
 
 - The site can access the page API and its own origin storage. Configuration, learned outcomes and saved rules use `APS23_CONFIG`, `APS23_LEARNING` and `APS23_RULES` in local storage by default.
-- Event samples stay in memory. An explicit session export uses session storage. APS has no analytics upload endpoint. The optional rule import API can fetch a URL supplied by the caller.
+- Event samples stay in memory. An explicit session export uses session storage. APS has no analytics upload endpoint. The optional rule import API accepts JSON or an HTTPS URL on a supported rule host. It omits credentials and rejects redirects.
 - Pause detection is heuristic. Custom player controls, autoplay policies, DRM, suspended tabs and operating-system power management can prevent recovery or lead to misclassification.
-- Page hooks can change focus, visibility and pause behavior. The top-level runtime cannot inspect cross-origin player documents or closed shadow roots. A userscript manager must support page-context execution.
+- Page hooks can change focus, visibility and pause behavior. APS observes open shadow roots, including ones attached after startup. It leaves cross-origin documents and closed shadow roots alone. A userscript manager must support page-context execution.
 
 ## Development
 
-Use Node.js 22 or newer and npm. The only direct development dependency is esbuild. Neither installation needs Node.js or a runtime dependency download.
+Use Node.js 22 or newer and npm. The build uses esbuild for bundling and fflate for ZIP creation. Neither installation needs Node.js or a runtime dependency download.
 
 ```sh
 npm ci --ignore-scripts
@@ -92,7 +112,7 @@ npm run build
 npm run validate
 ```
 
-Edit [src/](./src/). The [build script](./scripts/build.mjs) bundles the shared [entry point](./src/main.js) into the checked-in [userscript](./APS.user.js) and an unpacked extension in `dist/extension/`. Validation checks for a stale userscript, parses both distributions and runs controlled regression cases. CI uses Node.js 22 and 24.
+Edit the [shared modules](./src/) and the [extension panel and relay](./extension/). The [build script](./scripts/build.mjs) produces the checked-in [userscript](./APS.user.js), an unpacked extension in `dist/extension/` and a ready-to-extract `dist/APS-chromium.zip`. Validation checks for a stale userscript, parses every entry point and runs controlled regression cases. CI uses Node.js 22 and 24.
 
 See the [contribution guide](./CONTRIBUTING.md) for a guide to the source files and [release checklist](./RELEASING.md) for packaging.
 

@@ -2,29 +2,64 @@ import { DEFAULTS, getConfig } from './config.js';
 import { APS, CONST, Clock, THRESHOLDS } from './core.js';
 import { Logger } from './runtime.js';
 
+const VERSION = 7;
+const count = n => Number.isSafeInteger(n) && n >= 0 ? n : 0;
+
+function readSite(raw) {
+    const site = Object.create(null);
+    site._lastAccess = count(raw._lastAccess);
+    for (const [key, value] of Object.entries(raw)) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+        if (key === '_weights') {
+            site._weights = Object.fromEntries(Object.entries(value).filter(([, n]) => Number.isFinite(n)));
+        } else if (!key.startsWith('_') && key.length <= 160) {
+            site[key] = { success: count(value.success), failed: count(value.failed), lastFail: count(value.lastFail) };
+        }
+    }
+    return site;
+}
+
 export const LearningEngine = {
-    _CURRENT_VERSION: 7,
     storage: DEFAULTS.learning.storage,
-    data: {},
+    data: Object.create(null),
     _saveTimer: null,
-    _lastSaved: '',
     _dirtySites: new Set(),
+
     load() {
-        this.storage = getConfig().learning.storage;
-        this.data = {};
+        clearTimeout(this._saveTimer);
+        this._saveTimer = null;
+        const cfg = getConfig().learning;
+        this.storage = cfg.storage;
+        this.data = Object.create(null);
         this._dirtySites.clear();
-        this._lastSaved = '';
-        if (!getConfig().learning.enabled) return;
+        if (!cfg.enabled) return;
         try {
-            this.data = JSON.parse(localStorage.getItem(this.storage)) || {};
-            this._migrate();
-        } catch (error) { Logger.trace('LearningEngine.load', error); this.data = {}; }
+            const raw = JSON.parse(localStorage.getItem(this.storage));
+            if (!raw || !(raw._meta?.version >= 5 && raw._meta.version <= VERSION)) return;
+            for (const [site, record] of Object.entries(raw)) {
+                if (site !== '_meta' && record && typeof record === 'object')
+                    this.data[site] = readSite(record);
+            }
+            this._prune();
+        } catch (error) { Logger.trace('Learning unavailable', error); }
     },
 
-    save() {
-        if (APS.destroyed || !getConfig().learning.enabled) return;
-        clearTimeout(this._saveTimer);
-        this._saveTimer = setTimeout(() => this.flush(), getConfig().learning.writeDebounce);
+    _prune() {
+        const { ttlDays, maxSites } = getConfig().learning;
+        const cutoff = Clock.wall() - ttlDays * CONST.MS_PER_DAY;
+        const names = Object.keys(this.data).sort((a, b) => this.data[b]._lastAccess - this.data[a]._lastAccess);
+        names.forEach((site, index) => {
+            if (index >= maxSites || this.data[site]._lastAccess < cutoff) delete this.data[site];
+        });
+    },
+
+    _touch(site) {
+        const record = this.data[site] ??= Object.create(null);
+        record._lastAccess = Clock.wall();
+        this._dirtySites.add(site);
+        if (this._saveTimer === null)
+            this._saveTimer = setTimeout(() => this.flush(), getConfig().learning.writeDebounce);
+        return record;
     },
 
     flush() {
@@ -33,106 +68,43 @@ export const LearningEngine = {
         if (!this._dirtySites.size) return;
         try {
             this._prune();
-            const json = JSON.stringify(this.data);
-            if (json !== this._lastSaved) localStorage.setItem(this.storage, json);
-            this._lastSaved = json;
+            const _meta = { version: VERSION, updated: Clock.wall() };
+            localStorage.setItem(this.storage, JSON.stringify({ ...this.data, _meta }));
             this._dirtySites.clear();
-        } catch (error) { Logger.trace('LearningEngine.save', error); }
+        } catch (error) { Logger.trace('Learning storage unavailable', error); }
     },
 
-    _migrate() {
-        if (!this.data._meta) {
-            this.data = { _meta: { version: this._CURRENT_VERSION, updated: Clock.wall() } };
-            return;
-        }
-        const ver = this.data._meta.version || 0;
-        if (ver < this._CURRENT_VERSION) {
-            if (ver < 5) {
-                this.data = { _meta: { version: this._CURRENT_VERSION, updated: Clock.wall() } };
-                Logger.log('LearningEngine: migrated from v' + ver + ' (data reset)');
-            } else {
-                this.data._meta.version = this._CURRENT_VERSION;
-                this.data._meta.updated = Clock.wall();
-            }
-        }
+    record(site, key, success) {
+        if (APS.destroyed || !getConfig().learning.enabled) return;
+        const item = this._touch(site)[key] ??= { success: 0, failed: 0, lastFail: 0 };
+        if (success) item.success++;
+        else { item.failed++; item.lastFail = Clock.wall(); }
     },
-
-    _prune() {
-        const cfg = getConfig().learning;
-        const sites = Object.keys(this.data).filter(k => k !== '_meta');
-        const triggerCount = Math.ceil(cfg.maxSites * THRESHOLDS.LEARNING_PRUNE_TRIGGER);
-        if (sites.length <= triggerCount) return;
-        const cutoff = Clock.wall() - cfg.ttlDays * CONST.MS_PER_DAY;
-        for (const s of sites) {
-            if ((this.data[s]._lastAccess ?? 0) < cutoff) delete this.data[s];
-        }
-        const remaining = Object.keys(this.data).filter(k => k !== '_meta');
-        if (remaining.length > cfg.maxSites) {
-            remaining.sort((a, b) =>
-                (this.data[a]._lastAccess ?? 0) - (this.data[b]._lastAccess ?? 0));
-            remaining.slice(0, remaining.length - cfg.maxSites)
-                .forEach(s => delete this.data[s]);
-        }
-    },
-
-    record(site, reason, result) {
-        if (!getConfig().learning.enabled) return;
-        if (!this.data[site]) this.data[site] = { _lastAccess: Clock.wall() };
-        if (!this.data[site][reason])
-            this.data[site][reason] = { success: 0, failed: 0, lastFail: 0 };
-        if (result) this.data[site][reason].success++;
-        else {
-            this.data[site][reason].failed++;
-            this.data[site][reason].lastFail = Clock.wall();
-        }
-        this.data[site]._lastAccess = Clock.wall();
-        this._dirtySites.add(site);
-        this.save();
-    },
+    recordStrategy(site, name, success) { this.record(site, 'strat:' + name, success); },
 
     shouldRecover(site, reason) {
-        const item = this.data?.[site]?.[reason];
-        if (!item) return true;
+        if (!getConfig().learning.enabled) return true;
+        const item = this.data[site]?.[reason];
+        if (!item || item.failed < 3 || !item.lastFail) return true;
+        // Allow a new probe after backoff. A skipped probe never moves lastFail.
+        return this.confidence(site, reason) >= THRESHOLDS.LOW_CONFIDENCE_BLOCK ||
+            Clock.wall() - item.lastFail >= getConfig().recovery.maxBackoff;
+    },
+
+    confidence(site, key) {
+        const item = this.data[site]?.[key];
+        if (!item || !getConfig().learning.enabled) return CONST.NEUTRAL_CONFIDENCE;
         if (item.lastFail && Clock.wall() - item.lastFail > CONST.LEARNING_FAIL_EXPIRY_DAYS * CONST.MS_PER_DAY) {
-            delete this.data[site][reason]; this._dirtySites.add(site); this.save(); return true;
+            delete this._touch(site)[key];
+            return CONST.NEUTRAL_CONFIDENCE;
         }
-        return item.success >= item.failed;
-    },
-
-    recordStrategy(site, name, success) {
-        if (!getConfig().learning.enabled) return;
-        const key = 'strat:' + name;
-        if (!this.data[site]) this.data[site] = { _lastAccess: Clock.wall() };
-        if (!this.data[site][key]) this.data[site][key] = { success: 0, failed: 0 };
-        if (success) this.data[site][key].success++;
-        else this.data[site][key].failed++;
-        this.data[site]._lastAccess = Clock.wall();
-        this._dirtySites.add(site);
-        this.save();
-    },
-
-    strategySuccessRate(site, name) {
-        const item = this.data?.[site]?.['strat:' + name];
-        if (!item) return CONST.NEUTRAL_CONFIDENCE;
-        const total = item.success + item.failed;
-        return total === 0 ? CONST.NEUTRAL_CONFIDENCE : item.success / total;
-    },
-
-    confidence(site, reason) {
-        const item = this.data?.[site]?.[reason];
-        if (!item) return CONST.NEUTRAL_CONFIDENCE;
         return (item.success + 1) / (item.success + item.failed + 2);
     },
-
-    getWeights(site) { return this.data?.[site]?._weights || null; },
+    strategySuccessRate(site, name) { return this.confidence(site, 'strat:' + name); },
+    getWeights(site) { return this.data[site]?._weights || null; },
     setWeights(site, weights) {
-        if (!getConfig().learning.enabled) return;
-        if (!this.data[site]) this.data[site] = { _lastAccess: Clock.wall() };
-        this.data[site]._weights = weights;
-        this.data[site]._lastAccess = Clock.wall();
-        this._dirtySites.add(site);
-        this.save();
+        if (!APS.destroyed && getConfig().learning.enabled)
+            this._touch(site)._weights = weights ? { ...weights } : null;
     },
-
     get dirtyCount() { return this._dirtySites.size; }
 };

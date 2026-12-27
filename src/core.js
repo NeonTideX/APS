@@ -17,7 +17,9 @@
  * @property {number} recoveryLevel
  * @property {number} escalateCount
  * @property {string|null} _recoveryReason
- * @property {number|null} _hlsTimer
+ * @property {string|object} source
+ * @property {boolean} played
+ * @property {number} attempts
  * @property {boolean} _hlsActive
  * @property {number} _hlsNoProgress
  * @property {number} _hlsLastTime
@@ -58,13 +60,7 @@ export const APS_EVENTS = Object.freeze({
     RECOVERY_ESCALATE:   'recovery:escalate',
     RECOVERY_SUCCESS:    'recovery-success',
     RECOVERY_FAILED:     'recovery-failed',
-    BUFFER_WARNING:      'buffer-warning',
-    PERFORMANCE:         'performance',
-    HEALTH:              'health',
     CONFIG_CHANGED:      'config:changed',
-    FRAME_MEDIA:         'frame:media',
-    DRM_UPDATE:          'drm-update',
-    MSE_BUFFER_CREATED:  'mse-buffer-created',
     PAGE_VISIBLE:        'page:visible',
     PAGE_HIDDEN:         'page:hidden',
     PAGE_FOCUS:          'page:focus',
@@ -109,18 +105,10 @@ export const REASONS = Object.freeze({
     WATCHDOG:              'watchdog',
     STATE_TIMEOUT_PREFIX:  'state-timeout:',
     RECOVERY_PREFIX:       'recovery:',
-    BRIDGE_PREFIX:         'bridge:',
     RECOVER_ENDED:         'recover-ended',
-    BLOCKED_BY_LEARNING:   'blocked-by-learning',
     RECOVERY_SUCCESS:      'recovery-success',
     RECOVERY_FAILED:       'recovery-failed',
     RECOVERY_TIMEOUT:      'recovery-timeout',
-    ESCALATED_PREFIX:      'escalated:L',
-    MAX_LEVEL_REACHED:     'max-level-reached',
-    NO_ESCALATION_STRATEGY:'no-escalation-strategy',
-    MISSING_ESCALATION_DEF:'missing-escalation-def',
-    ESCALATION_COND_BLOCKED:'escalation-condition-blocked:',
-    ALL_LEVELS_EXHAUSTED:  'all-levels-exhausted',
     CLEAR_USER_PAUSE:      'clear-user-pause',
     ENCRYPTED:             'encrypted',
     WAITING_KEY:           'waiting-key'
@@ -134,21 +122,13 @@ export const CONST = deepFreeze({
     /* Timing (ms) */
     MS_PER_DAY:                  86_400_000,
     LEARNING_FAIL_EXPIRY_DAYS:   7,
-    BOOT_TIMEOUT_MS:             10_000,
-    BOOT_MAX_POLL_DELAY:         2_000,
-    BOOT_INITIAL_DELAY:          50,
-    BOOT_DELAY_MULTIPLIER:       1.5,
     RULE_FETCH_TIMEOUT_MS:       10_000,
-    LOCK_CHECK_INTERVAL:         5_000,
     PERF_MONITOR_INTERVAL:       2_000,
     PERF_SAMPLE_SIZE:            20,
     SCORE_FULL_INTERVAL:         30_000,
     SCORE_INCREMENTAL_INTERVAL:  2_000,
     WAKE_MONITOR_INTERVAL:       15_000,
-    STREAM_MONITOR_INTERVAL:     3_000,
-    BG_BUFFER_SAMPLE_INTERVAL:   5_000,
     STRATEGY_REWEIGHT_INTERVAL:  60_000,
-    MEMORY_GUARD_INTERVAL:       30_000,
     UTILITY_CLEAN_INTERVAL:      5_000,
 
     /* Scoring */
@@ -191,9 +171,6 @@ export const CONST = deepFreeze({
 
     /* MediaStore */
     MEDIA_STORE_HARD_CAP:        50,
-
-    /* FrameBridge */
-    TARGET_ORIGIN_MAX_LEN:       256,
 
     /* ConfigValidator string limits */
     CONFIG_STR_MAX_LEN:          50,
@@ -324,32 +301,31 @@ export const SafeRegex = {
     }
 };
 
-export const LOG_LEVEL = Object.freeze({ ERROR:1, WARN:2, INFO:3, LOG:4, DEBUG:5, TRACE:6 });
 
 export const TIMING = deepFreeze({
     TIMEUPDATE_EPSILON:0.1, SEEK_NUDGE:0.05, DRM_RETRY_DELAY:200,
     USER_EVENT_WINDOW:150, HARD_RELOAD_CLEAR_WAIT:300, HARD_RELOAD_LOAD_WAIT:500,
     MUTED_RESTORE_DEFAULT:2000,
-    GLOBAL_RECOVER_DELAY:500, VISIBILITY_RECOVER_DELAY:500, AUDIO_RESUME_TIMEOUT:60000,
+    GLOBAL_RECOVER_DELAY:500, AUDIO_RESUME_TIMEOUT:60000,
     LONG_HIDDEN_THRESHOLD:300_000, PLAYER_DELEGATE_WAIT:500,
     RECOVER_ENDED_SEEK:0.2, BUFFER_VELOCITY_WINDOW:1000, PRIORITY_AGE_INTERVAL:5000,
     LOCK_MAX_HOLD:300_000, WAKELOCK_DEBOUNCE:2000, WORKER_FLUSH_THROTTLE:3000,
     FPS_EMA_ALPHA:0.9, FRAME_BUDGET_MS:16.67, MIN_SCHEDULER_DELAY:50,
-    RETRY_BASE_MS:300, RETRY_MAX_DELAY:5000, DOM_OBSERVER_QUEUE_MAX:500,
-    DOM_OBSERVER_BG_DELAY:100, VISIBILITY_COMPENSATE_MS:200, VISIBILITY_COMPENSATE_MAX:3
+    DOM_OBSERVER_QUEUE_MAX:500,
+    DOM_OBSERVER_BG_DELAY:100
 });
 
 export const THRESHOLDS = deepFreeze({
     FPS_HIGH_LOAD:20, FPS_MEDIUM_LOAD:40,
     SCHEDULER_SCALE_HIGH:2, SCHEDULER_SCALE_MEDIUM:1.5, SCHEDULER_SCALE_NORMAL:1,
-    RECOVERY_THROTTLE_BASE:1000, RECOVERY_THROTTLE_MAX:60000,
+    RECOVERY_THROTTLE_BASE:1000,
     LOW_CONFIDENCE_BLOCK:0.3, VERY_LOW_CONFIDENCE:0.4,
     MIN_BUFFER_AHEAD:1, READY_STATE_MIN:2, READY_STATE_HAVE_FUTURE:3,
     WATCHDOG_BUFFER_SAFE:2, STACK_SUBSTRING_MAX:400,
     RULE_MAX_LENGTH:10000, RULE_NAME_MAX:100, RULE_MATCH_MAX:500, RULE_FN_BODY_MAX:5000,
-    STRATEGY_FALLBACK_PRIORITY_PENALTY:50, MEMORY_PRESSURE_RATIO:0.85,
+    STRATEGY_FALLBACK_PRIORITY_PENALTY:50,
     MAX_AGED_PRIORITY:14,
-    WORKER_PING_MIN:500, WORKER_PING_MAX:60000, LEARNING_PRUNE_TRIGGER:1.2
+    WORKER_PING_MIN:500, WORKER_PING_MAX:60000
 });
 
 export class LRUCache {
@@ -402,6 +378,12 @@ export class RingHistory {
         this._buf[this._idx] = item;
         this._idx = (this._idx + 1) % this._cap;
         if (this._count < this._cap) this._count++;
+    }
+    resize(capacity) {
+        if (capacity === this._cap) return this;
+        const next = new RingHistory(capacity);
+        for (const item of this) next.push(item);
+        return next;
     }
     pushAll(items) { for (let i = 0; i < items.length; i++) this.push(items[i]); }
     _at(index) {

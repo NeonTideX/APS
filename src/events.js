@@ -14,92 +14,45 @@ export const Assert = {
     }
 };
 
-const EVENT_PRIORITY = Object.freeze({
-    [APS_EVENTS.RECOVERY_ESCALATE]:10,[APS_EVENTS.RECOVERY_SUCCESS]:9,[APS_EVENTS.RECOVERY_FAILED]:9,
-    [APS_EVENTS.BUFFER_WARNING]:8,[APS_EVENTS.CONFIG_CHANGED]:7,
-    [APS_EVENTS.STATE_CHANGE]:6,[APS_EVENTS.ACTIVE_CHANGED]:6,
-    [APS_EVENTS.INSTANCE_ADDED]:5,[APS_EVENTS.INSTANCE_REMOVED]:5,
-    [APS_EVENTS.PERFORMANCE]:2,[APS_EVENTS.HEALTH]:2
-});
-
+// Synchronous by design. Nested emissions run after the current subscribers.
+// A fixed per-dispatch limit also bounds cycles between listener groups.
 export const EventBus = {
-    events: new Map(), _emitting: false, _queue: [],
+    _listeners: new Map(),
+    _queue: [],
     on(type, fn) {
-        if (!this.events.has(type)) this.events.set(type, new Set());
-        const listeners = this.events.get(type);
-        listeners.add(fn);
-        return () => listeners.delete(fn);
+        const previous = this._listeners.get(type) ?? [];
+        this._listeners.set(type, [...previous, fn]);
+        return () => {
+            const current = this._listeners.get(type);
+            if (current) this._listeners.set(type, current.filter(listener => listener !== fn));
+        };
     },
-    emit(type, data) {
-        const list = this.events.get(type);
-        if (!list || list.size === 0) return;
-        if (this._emitting) {
-            if (this._queue.length >= LIMITS.EVENTBUS_QUEUE_MAX) {
-                const prio = EVENT_PRIORITY[type] ?? 0;
-                const minIdx = this._queue.findIndex(q => (q[2] ?? 0) < prio);
-                if (minIdx >= 0) {
-                    try { Telemetry.push({type:'eventbus-overflow',dropped:this._queue[minIdx][0]}); } catch(_){}
-                    this._queue.splice(minIdx, 1);
-                } else {
-                    try { Telemetry.push({type:'eventbus-overflow',dropped:type}); } catch(_){}
-                    Logger.warn('EventBus queue overflow, dropping:', type);
-                    return;
-                }
-            }
-            this._queue.push([type, data, EVENT_PRIORITY[type] ?? 0]);
+    emit(type, payload) {
+        if (!this._listeners.has(type)) return;
+        if (this._queue.length >= LIMITS.EVENTBUS_QUEUE_MAX) {
+            Telemetry.push({ type: 'eventbus-overflow', dropped: type });
             return;
         }
-        this._emitting = true;
+        this._queue.push({ type, payload });
+        if (this._queue.length > 1) return;
         try {
-            this._dispatch(type, data);
-            let head = 0;
-            while (head < this._queue.length) { const [n,d] = this._queue[head++]; this._dispatch(n,d); }
-        } finally {
-            this._queue.length = 0;
-            this._emitting = false;
-        }
-    },
-    _dispatch(type, data) {
-        const list = this.events.get(type);
-        if (!list || list.size === 0) return;
-        const snapshot = [...list];
-        for (const fn of snapshot) { try { fn(data); } catch (e) { Logger.warn('event:'+type, e); } }
+            for (const event of this._queue) {
+                for (const listener of this._listeners.get(event.type) ?? []) {
+                    try { listener(event.payload); }
+                    catch (error) { Logger.warn('event ' + event.type, error); }
+                }
+            }
+        } finally { this._queue.length = 0; }
     },
     clear() {
-        this.events.clear();
+        this._listeners.clear();
         this._queue.length = 0;
     }
 };
 
 export const MediaStore = {
     _instances: new Map(), _mediaMap: new WeakMap(), _activeId: null,
-    _idCounter: 0, _subs: new Map(), _subsSorted: new Map(),
-    _listCache: null,
-    subscribe(event, fn, { scope='external', priority=0 } = {}) {
-        if (!this._subs.has(event)) this._subs.set(event, new Map());
-        this._subs.get(event).set(fn, { scope, priority });
-        this._subsSorted.delete(event);
-        return () => {
-            this._subs.get(event)?.delete(fn);
-            this._subsSorted.delete(event);
-        };
-    },
-    _emit(event, data) {
-        let sorted = this._subsSorted.get(event);
-        if (!sorted) {
-            const subscribers = this._subs.get(event);
-            if (!subscribers?.size) return;
-            sorted = [...subscribers].sort((a, b) => b[1].priority - a[1].priority);
-            this._subsSorted.set(event, sorted);
-        }
-        for (const [fn] of sorted) { try { fn(data); } catch(e){ Logger.warn('MediaStore:'+event,e); } }
-    },
-    emitPageEvent(event, data) {
-        const allowed = [APS_EVENTS.PAGE_VISIBLE,APS_EVENTS.PAGE_HIDDEN,APS_EVENTS.PAGE_FOCUS,APS_EVENTS.PAGE_BLUR];
-        if (!allowed.includes(event)) return;
-        this._emit(event, data);
-    },
-    notifyStateChange(record){ this._emit(APS_EVENTS.STATE_CHANGE, record); },
+    _idCounter: 0, _listCache: null,
     _insert(media, instance) {
         const id = ++this._idCounter;
         instance.id = id;
@@ -116,7 +69,7 @@ export const MediaStore = {
         Assert.invariant(Utils.isMedia(media), 'MediaStore.add: not a media element');
         const id = this._insert(media, instance);
         this._listCache = null;
-        this._emit(APS_EVENTS.INSTANCE_ADDED, { instance, id });
+        EventBus.emit(APS_EVENTS.INSTANCE_ADDED, { instance, id });
         return id;
     },
     remove(media) {
@@ -126,12 +79,12 @@ export const MediaStore = {
         this._instances.delete(id); this._mediaMap.delete(media);
         this._listCache = null;
         if (this._activeId === id) this.setActive(null);
-        this._emit(APS_EVENTS.INSTANCE_REMOVED, { instance, id });
+        EventBus.emit(APS_EVENTS.INSTANCE_REMOVED, { instance, id });
     },
     setActive(id) {
         if (this._activeId === id) return;
         const old = this._activeId; this._activeId = id;
-        this._emit(APS_EVENTS.ACTIVE_CHANGED, { old, current: id });
+        EventBus.emit(APS_EVENTS.ACTIVE_CHANGED, { old, current: id });
     },
     get(media){ const id = this._mediaMap.get(media); return id !== undefined ? this._instances.get(id) : undefined; },
     getById(id){ return this._instances.get(id); },
@@ -144,14 +97,7 @@ export const MediaStore = {
     get size(){ return this._instances.size; },
     clear() {
         this._instances.clear(); this._mediaMap = new WeakMap();
-        this._activeId = null; this._subs.clear(); this._subsSorted.clear();
+        this._activeId = null;
         this._listCache = null;
     },
 };
-
-export const MEDIA_EVENTS = Object.freeze({
-    PLAY_STARTED:'media:play-started', PLAYING:'media:playing', PAUSED:'media:paused',
-    BUFFERING:'media:buffering', STALLED:'media:stalled', ENDED:'media:ended',
-    PROGRESS:'media:progress', VOLUME_CHANGED:'media:volume-changed',
-    EMPTIED:'media:emptied', ERROR_OCCURRED:'media:error', INTERACTION:'media:interaction'
-});

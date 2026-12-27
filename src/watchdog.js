@@ -1,60 +1,41 @@
 import { getConfig } from './config.js';
-import { APS_EVENTS, Clock, MEDIA_STATE, REASONS, THRESHOLDS } from './core.js';
+import { Clock, MEDIA_STATE, REASONS, THRESHOLDS } from './core.js';
 import { RecoveryReason, enqueueRecovery } from './dispatch.js';
-import { EventBus, MediaStore } from './events.js';
-import { MediaRegistry } from './playback.js';
+import { MediaStore } from './events.js';
 import { StateMachine } from './state.js';
 import { BufferPredictor, StreamEngine } from './streams.js';
 
+// Progress is owned by each playback session. Time spent paused or seeking
+// cannot count towards a later stall.
 export const Watchdog = {
-    data: new WeakMap(),
-    track(ins) {
-        this.data.set(ins.media, { time: ins.media.currentTime, stamp: Clock.wall() });
-    },
-
-    check(ins, cfg) {
-        const resolvedCfg = cfg || getConfig();
-        if (!resolvedCfg.watchdog.enabled) return;
-        if (ins.state === MEDIA_STATE.DESTROYED || ins.recovering) return;
+    check(ins, cfg = getConfig().watchdog) {
         const m = ins.media;
-        if (!m.isConnected) { MediaRegistry.remove(m); return; }
-        if (m.paused || m.ended) return;
-
+        if (!cfg.enabled || ins.recovering || ins.userPaused || !m.isConnected ||
+            m.paused || m.ended || m.seeking || m.error) return;
+        const now = Clock.wall();
         const { buffer } = StreamEngine.analyze(ins);
-        if (BufferPredictor.predict(ins, buffer)) {
-            EventBus.emit(APS_EVENTS.BUFFER_WARNING, ins);
+        const low = BufferPredictor.predict(ins, buffer);
+        const moved = Math.abs(m.currentTime - (ins._watchTime ?? ins.lastTime)) > cfg.epsilon;
+        ins._watchTime = m.currentTime;
+        const buffered = m.readyState >= THRESHOLDS.READY_STATE_HAVE_FUTURE &&
+            buffer > THRESHOLDS.WATCHDOG_BUFFER_SAFE;
+        if (moved) {
+            ins.lastTime = m.currentTime;
+            ins.lastProgress = now;
         }
-
-        const d = this.data.get(m);
-        if (!d) { this.track(ins); return; }
-        const moved = Math.abs(m.currentTime - d.time) > resolvedCfg.watchdog.epsilon;
-        if (moved) { this.track(ins); return; }
-
-        if (m.readyState >= THRESHOLDS.READY_STATE_HAVE_FUTURE &&
-            buffer > THRESHOLDS.WATCHDOG_BUFFER_SAFE) {
-            this.track(ins);
-            return;
-        }
-
-        if (Clock.wall() - d.stamp > resolvedCfg.watchdog.timeout) {
+        const timeout = ins.state === MEDIA_STATE.STALLED ? cfg.stall : cfg.timeout;
+        if (now - ins.lastProgress >= timeout) {
             StateMachine.transition(ins, MEDIA_STATE.STALLED, REASONS.WATCHDOG);
             enqueueRecovery(ins, RecoveryReason.STALL);
-            this.track(ins);
+            ins.lastProgress = now;
+        } else if (low && !moved && !buffered && now - ins.lastProgress >= cfg.interval) {
+            enqueueRecovery(ins, RecoveryReason.BUFFER_LOW);
         }
     },
 
     sweepAll() {
-        const cfg = getConfig();
-        const active = MediaStore.getActive();
-        if (active && !active.media.paused && !active.userPaused) {
-            this.check(active, cfg);
-        }
-        for (const ins of MediaStore.list()) {
-            if (ins === active) continue;
-            if (ins.state === MEDIA_STATE.DESTROYED) continue;
-            if (ins.media.paused || ins.media.ended) continue;
-            if (ins.userPaused) continue;
-            this.check(ins, cfg);
-        }
+        const { watchdog } = getConfig();
+        if (!watchdog.enabled) return;
+        for (const ins of MediaStore.list()) this.check(ins, watchdog);
     }
 };

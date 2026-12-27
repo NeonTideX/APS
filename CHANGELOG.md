@@ -1,6 +1,23 @@
 # Changelog
 
-## Unreleased (1.1.0)
+## Unreleased (1.2.0)
+
+### Extension and delivery
+
+- Open the toolbar panel to inspect playback, suspend recovery on this page or request a new scan. The panel uses the existing HTTP and HTTPS site access.
+- Build the userscript, unpacked extension and a ZIP with fixed file order and timestamps together. Use the same ZIP in release preparation.
+
+### Playback and performance
+
+- Separate page listeners, player sessions and playback-dependent tasks. Stop optional background services when playback no longer needs them.
+- Walk media, frames and open shadow trees in bounded slices. Observe newly attached open roots and keep state across player moves.
+- Reset retry, intent and stream information when a player changes sources. Route media keys directly to the active player.
+- Check recovery eligibility before spending budget. Share one deadline timer for queued retries, verify playback after a stall and reserve disruptive strategies for escalation.
+- Store outcomes only for attempted strategies. Expire stale records and allow recovery to resume after a cooldown.
+- Apply validated settings and resets through the same runtime controls. Keep diagnostics separate from mutable player data.
+- Match built-in sites by hostname, validate rule imports as a batch and require HTTPS for remote rule data. Remove unused cross-origin messages and global media-key and source-buffer hooks.
+
+## 1.1.0 (main build)
 
 ### Installation and development
 
@@ -17,7 +34,6 @@
 - Share buffer samples across watchdog checks and key visibility measurements by element. Avoid attributing unrelated page errors to the APS circuit breaker.
 - Install page hooks directly in the page context and restore the original descriptors on shutdown. The legacy bridge.cspFallback option is accepted for stored configuration compatibility.
 - Restore learning data before applying saved weights and flush pending writes on shutdown. Keep custom rules across registry rebuilds.
-
 - Resetting the shadow DOM cache now disconnects its observers. Stopping APS also releases them so teardown can finish clearing state timers.
 
 ## V1 (1.0.0) - 2026-10-26

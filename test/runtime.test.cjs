@@ -141,3 +141,27 @@ test('recovery safely ignores missing instances', async () => {
     assert.equal(await engine.recover(null), false);
     assert.equal(await engine.recover(undefined), false);
 });
+
+test('one failure does not lock out later recovery and stale records expire on load', () => {
+    const h = createRuntime({ setTimeout, clearTimeout, localStorage: {
+        getItem: () => JSON.stringify({ _meta: { version: 7 }, old: { _lastAccess: 1 } }),
+        setItem() {}
+    } });
+    h.LearningEngine.load();
+    assert.equal(h.LearningEngine.data.old, undefined);
+    h.LearningEngine.record('example.test', 'stall', false);
+    assert.equal(h.LearningEngine.shouldRecover('example.test', 'stall'), true);
+    h.LearningEngine.flush();
+});
+
+test('site rules match host boundaries and an invalid batch leaves previous rules intact', async () => {
+    const h = createRuntime({ location: { hostname: 'notyoutube.com', pathname: '/youtube.com' } });
+    h.SitePluginRegistry.detect();
+    assert.equal(h.SitePluginRegistry.activeName, 'Default');
+    const before = h.PluginHotReload.list();
+    const result = await h.PluginHotReload.import(JSON.stringify([
+        { name: 'Good', match: 'example' }, { name: 'Bad', match: '[' }
+    ]));
+    assert.equal(result.ok, false);
+    assert.deepEqual(h.PluginHotReload.list(), before);
+});

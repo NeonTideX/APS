@@ -329,3 +329,32 @@ test('a resumed player cannot be restarted by a stale pause timer', async () => 
     assert.equal(calls, 0);
     assert.equal(h.RecoveryBudget._totalAttempts, 0);
 });
+
+test('inactive tasks leave the wake queue and only run once after long suspension', () => {
+    const h = loadRuntime();
+    let calls = 0;
+    h.Scheduler.register('active', () => calls++, 100, 10, { activeOnly: true, backgroundSkip: true });
+    assert.equal(h.timers.size, 0);
+    h.Scheduler.setActivity(true, true);
+    assert.equal(h.timers.size, 1);
+    h.setVisible(false);
+    assert.equal(h.timers.size, 0);
+    h.advance(300000);
+    h.setVisible(true);
+    h.frame();
+    assert.equal(calls, 1);
+    h.Scheduler.setActivity(true, false);
+    assert.equal(h.timers.size, 0);
+});
+
+test('denied recoveries use no slots or budget and leave no learning sample', async () => {
+    const h = loadRuntime(), ins = mediaInstance();
+    ins.played = false;
+    h.RecoveryDispatcher._admit = (instance, reason) => h.RecoveryEngine.eligible(instance, reason);
+    h.RecoveryDispatcher._executor = () => { throw new Error('unexpected dispatch'); };
+    h.enqueueRecovery(ins, 'auto_pause');
+    await settle();
+    assert.equal(h.RecoveryBudget._totalAttempts, 0);
+    assert.equal(h.LearningEngine.dirtyCount, 0);
+    assert.equal(h.RecoveryDispatcher.size, 0);
+});

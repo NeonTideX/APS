@@ -8,7 +8,6 @@ export const LIMITS = deepFreeze({
     BUFFER_PREDICTOR_SAMPLES:20, BUFFER_PREDICTOR_LOW:3,
     EVENTBUS_QUEUE_MAX:200,
     SCHEDULER_TICK_BUDGET_MS:4,
-    ESCALATION_MAX_DEPTH:10,
     HLS_MAX_SCHEDULE_COUNT:500, BRIDGE_PROTOCOL_VERSION:3,
     RECOVERY_MAX_CONCURRENT:3, CACHE_PRUNE_INTERVAL:60000,
     MSE_EMPTIED_GRACE_MULT:10
@@ -110,12 +109,22 @@ export function getConfig() { return ConfigStore.get(); }
 
 export const ConfigValidator = {
     _rules: {
-        'recovery.retry':              { min: 1, max: 20 },
+        'learning.maxSites':          { min: 1, max: 1000, integer: true },
+        'learning.ttlDays':           { min: 1, max: 3650 },
+        'limits.pauseLogLimit':       { min: 1, max: 10000, integer: true },
+        'limits.cacheMaxSize':        { min: 1, max: 10000, integer: true },
+        'intent.minThreshold':        { max: 1 },
+        'intent.decay':               { min: 1 },
+        'intent.adaptLearningRate':   { max: 1 },
+        'intent.adaptMaxWeight':      { min: 0.01, max: 1 },
+        'intent.adaptMinWeight':      { max: 1 },
+        'scheduler.highLoadThreshold':{ max: 1 },
+        'recovery.retry':              { min: 1, max: 20, integer: true },
         'recovery.interval':           { min: 1000, max: 120000 },
         'recovery.timeout':            { min: 1000, max: 60000 },
         'recovery.maxBackoff':         { min: 5000, max: 300000 },
         'recovery.recoveringTimeout':  { min: 5000, max: 120000 },
-        'recovery.maxLevel':           { min: 1, max: 10 },
+        'recovery.maxLevel':           { min: 1, max: 10, integer: true },
         'recovery.confidence':         { min: 0, max: 1 },
         'recovery.verifyDelay':        { min: 0, max: 10000 },
         'watchdog.interval':           { min: 1000, max: 60000 },
@@ -123,7 +132,7 @@ export const ConfigValidator = {
         'scheduler.foreground':        { min: 100, max: 10000 },
         'scheduler.background':        { min: 500, max: 30000 },
         'scanner.interval':            { min: 2000, max: 300000 },
-        'scanner.chunk':               { min: 1, integer: true },
+        'scanner.chunk':               { min: 1, max: 5000, integer: true },
         'scanner.delay':               { min: 0 },
         'scanner.idleInterval':        { min: 100 },
         'scanner.gcInterval':          { min: 100 },
@@ -131,16 +140,16 @@ export const ConfigValidator = {
         'perf.backgroundMultiplier':   { min: 0.1 },
         'perf.foregroundMultiplier':   { min: 0.1 },
         'limits.historyLength':        { min: 1, max: 10000, integer: true },
-        'scanner.maxNodes':            { min: 50, max: 5000 },
+        'scanner.maxNodes':            { min: 50, max: 5000, integer: true },
         'intent.threshold':            { min: 0.05, max: 0.95 },
-        'intent.history':              { min: 10, max: 500 },
-        'intent.multiPauseCount':      { min: 1, max: 10 },
-        'circuitBreaker.maxErrors':    { min: 5, max: 500 },
+        'intent.history':              { min: 10, max: 500, integer: true },
+        'intent.multiPauseCount':      { min: 1, max: 10, integer: true },
+        'circuitBreaker.maxErrors':    { min: 5, max: 500, integer: true },
         'circuitBreaker.windowMs':     { min: 5000, max: 300000 },
         'circuitBreaker.cooldownMs':   { min: 5000, max: 300000 },
         'telemetry.bufferSize':        { min: 50, max: 5000, integer: true },
-        'filters.maxManaged':          { min: 1, max: 50 },
-        'shadow.maxDepth':             { min: 1, max: 12 },
+        'filters.maxManaged':          { min: 1, max: 50, integer: true },
+        'shadow.maxDepth':             { min: 1, max: 12, integer: true },
         'health.interval':             { min: 2000, max: 120000 },
         'antiDetect.stealth':          { enum: ['none', 'basic', 'paranoid'] },
         'shield.stopPropagation':      { enum: ['passive', 'aggressive'] },
@@ -151,63 +160,46 @@ export const ConfigValidator = {
 
     validate(patch) {
         const errors = [];
-        const settings = new Map();
-        this._collectSettings(patch, DEFAULTS, '', settings, errors, new WeakSet());
-        if (errors.length) return { ok: false, errors, value: patch };
-        for (const [path, rule] of Object.entries(this._rules)) {
-            if (!settings.has(path)) continue;
-            const val = settings.get(path);
-            if (rule.integer && !Number.isInteger(val))
-                errors.push(path + ': expected integer');
-            if (rule.enum && !rule.enum.includes(val)) {
-                errors.push(path + ': value "' + val + '" not in [' + rule.enum.join(', ') + ']'); continue;
-            }
-            if (rule.maxItemLength && ![...val].every(item => typeof item === 'string' && item.length < rule.maxItemLength)) {
-                errors.push(path + ': custom validation failed'); continue;
-            }
-            if (rule.min !== undefined && val < rule.min)
-                errors.push(path + ': ' + val + ' < min ' + rule.min);
-            if (rule.max !== undefined && val > rule.max)
-                errors.push(path + ': ' + val + ' > max ' + rule.max);
+        try {
+            const value = this._read(patch, DEFAULTS, '', errors, new WeakSet());
+            return { ok: !errors.length, errors, value };
+        } catch {
+            return { ok: false, errors: ['Unreadable configuration'] };
         }
-        return { ok: errors.length === 0, errors, value: patch };
     },
 
-    _collectSettings(value, schema, path, settings, errors, ancestors) {
-        const label = path || 'config';
+    _read(input, schema, path, errors, seen) {
+        const rule = this._rules[path] || {};
+        const invalid = message => errors.push((path || 'config') + ': ' + message);
         if (Array.isArray(schema)) {
-            if (!Array.isArray(value)) errors.push(label + ': expected array');
-            else settings.set(path, value);
-            return;
+            if (!Array.isArray(input) || input.length > 1000) return invalid('expected a bounded list');
+            const items = Array.from(input);
+            if (items.some(item => typeof item !== 'string' || item.length >= rule.maxItemLength))
+                return invalid('expected short strings');
+            return items;
         }
-        if (schema && typeof schema === 'object') {
-            if (!value || Object.prototype.toString.call(value) !== '[object Object]') {
-                errors.push(label + ': expected configuration object');
-                return;
+        if (typeof schema === 'object') {
+            if (!input || Object.prototype.toString.call(input) !== '[object Object]' || seen.has(input))
+                return invalid('expected a configuration object');
+            seen.add(input);
+            const copy = {};
+            for (const key of Object.keys(input)) {
+                if (!Object.hasOwn(schema, key)) { invalid('unknown key ' + key); continue; }
+                const child = path ? path + '.' + key : key;
+                copy[key] = this._read(input[key], schema[key], child, errors, seen);
             }
-            if (ancestors.has(value)) {
-                errors.push(label + ': circular configuration reference');
-                return;
-            }
-            ancestors.add(value);
-            for (const key of Object.keys(value)) {
-                const childPath = path ? path + '.' + key : key;
-                if (!Object.prototype.hasOwnProperty.call(schema, key)) {
-                    errors.push(childPath + ': unknown config key');
-                    continue;
-                }
-                this._collectSettings(value[key], schema[key], childPath, settings, errors, ancestors);
-            }
-            ancestors.delete(value);
-            return;
+            seen.delete(input);
+            return copy;
         }
-        if (typeof value !== typeof schema || value === null) {
-            errors.push(label + ': expected ' + typeof schema);
-        } else if (typeof value === 'number' && !Number.isFinite(value)) {
-            errors.push(label + ': expected finite number');
-        } else {
-            settings.set(path, value);
+        if (typeof input !== typeof schema) return invalid('expected ' + typeof schema);
+        if (typeof input === 'number') {
+            if (!Number.isFinite(input) || input < (rule.min ?? 0) || input > (rule.max ?? 2147483647))
+                return invalid('number out of range');
+            if (rule.integer && !Number.isInteger(input)) return invalid('expected integer');
         }
+        if (typeof input === 'string' && (!input.trim() || input.length > CONST.CONFIG_STR_MAX_LEN ||
+            (rule.enum && !rule.enum.includes(input)))) return invalid('unsupported value');
+        return input;
     }
 };
 

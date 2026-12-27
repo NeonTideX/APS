@@ -9,7 +9,7 @@ export const Scheduler = {
     _ticking: false, _paused: false, _wakeAt: Infinity,
     lastTick: 0, scale: 1,
     _frameDelta: TIMING.FRAME_BUDGET_MS, _sampleId: null,
-    _hiddenSince: 0,
+    _visible: true, _hasMedia: false, _active: false,
 
     _siftUp(i) {
         const heap = this._heap;
@@ -39,8 +39,24 @@ export const Scheduler = {
 
     _isCurrent(task) { return !task.cancelled && this._taskMap.get(task.id) === task; },
 
+    _eligible(task) {
+        return !task.paused && (!task.mediaOnly || this._hasMedia) &&
+            (!task.activeOnly || this._active) &&
+            !(this._visible ? task.foregroundSkip : task.backgroundSkip);
+    },
+
+    setActivity(hasMedia, active) {
+        if (hasMedia === this._hasMedia && active === this._active) return;
+        const scan = this._taskMap.get('scan');
+        if (scan && hasMedia !== this._hasMedia) scan.nextRun = Clock.mono() + this._interval(scan);
+        this._hasMedia = hasMedia;
+        this._active = active;
+        this._rebuildHeap();
+        this._ensureRunning();
+    },
+
     _rebuildHeap() {
-        this._heap = [...this._taskMap.values()].filter(task => !task.paused && task !== this._current);
+        this._heap = [...this._taskMap.values()].filter(task => this._eligible(task) && task !== this._current);
         for (let i = (this._heap.length >> 1) - 1; i >= 0; i--) this._siftDown(i);
     },
 
@@ -71,12 +87,11 @@ export const Scheduler = {
             foregroundSkip: opts.foregroundSkip === true,
             critical: priority >= 10,
             cancelled: false, errorCount: 0,
-            paused: false,
-            _compensateCount: 0
+            paused: false, mediaOnly: !!opts.mediaOnly, activeOnly: !!opts.activeOnly
         };
         task.nextRun = Clock.mono() + this._interval(task);
         this._taskMap.set(id, task);
-        this._heapPush(task);
+        if (this._eligible(task)) this._heapPush(task);
         this._ensureRunning();
     },
 
@@ -112,12 +127,6 @@ export const Scheduler = {
         this._ensureRunning();
     },
 
-    rescheduleAll() {
-        for (const task of this._taskMap.values()) task.nextRun = 0;
-        this._rebuildHeap();
-        this._ensureRunning();
-    },
-
     pause() { this._paused = true; this._stopLoop(); },
 
     resume() {
@@ -134,31 +143,12 @@ export const Scheduler = {
         }
     },
 
-    onVisibilityReturn() {
-        const now = Clock.mono();
-        if (this._hiddenSince <= 0) return;
-        const hiddenMs = now - this._hiddenSince;
-        this._hiddenSince = 0;
-        if (hiddenMs <= TIMING.VISIBILITY_COMPENSATE_MS) return;
-        for (const [, t] of this._taskMap) {
-            if (t.cancelled) continue;
-            if (t.nextRun < now) {
-                t.nextRun = now;
-                if (t.critical && hiddenMs > this._interval(t) * 2) {
-                    t._compensateCount = Math.min(
-                        Math.floor(hiddenMs / this._interval(t)),
-                        TIMING.VISIBILITY_COMPENSATE_MAX
-                    );
-                }
-            }
-        }
-        this._rebuildHeap();
-    },
-
     onVisibilityChange(visible) {
+        if (this._visible === visible) return;
+        this._visible = visible;
         this._stopLoop();
-        if (visible) this.onVisibilityReturn();
-        else this._hiddenSince = Clock.mono();
+        // One overdue execution per task, even after a long suspension.
+        this._rebuildHeap();
         this._ensureRunning();
     },
 
@@ -180,32 +170,26 @@ export const Scheduler = {
     },
 
     _runTask(task, now, telemetryEnabled) {
-        const runs = task._compensateCount > 0 ? 1 + task._compensateCount : 1;
-        for (let i = 0; i < runs; i++) {
-            if (this._paused || task.paused || !this._isCurrent(task)) break;
-            try {
-                const start = telemetryEnabled ? Clock.mono() : 0;
-                task.fn(now);
-                task.errorCount = 0;
-                if (telemetryEnabled) {
-                    const elapsed = Clock.mono() - start;
-                    Telemetry.perfMetrics.taskStats.totalExecutions++;
-                    if (elapsed > LIMITS.SCHEDULER_TICK_BUDGET_MS) {
-                        Telemetry.push({ type: 'slow-task', id: task.id, ms: Math.round(elapsed * 10) / 10 });
-                        Telemetry.perfMetrics.taskStats.slowTasks++;
-                    }
-                }
-            } catch (e) {
-                task.errorCount++;
-                Logger.warn('sched:' + task.id, e);
-                CircuitBreaker.record();
-                if (task.errorCount > CONST.TASK_MAX_CONSECUTIVE_ERRORS) {
-                    this.unregister(task.id);
-                    break;
+        try {
+            const start = telemetryEnabled ? Clock.mono() : 0;
+            task.fn(now);
+            task.errorCount = 0;
+            if (telemetryEnabled) {
+                const elapsed = Clock.mono() - start;
+                Telemetry.perfMetrics.taskStats.totalExecutions++;
+                if (elapsed > LIMITS.SCHEDULER_TICK_BUDGET_MS) {
+                    Telemetry.push({ type: 'slow-task', id: task.id, ms: Math.round(elapsed * 10) / 10 });
+                    Telemetry.perfMetrics.taskStats.slowTasks++;
                 }
             }
+        } catch (e) {
+            task.errorCount++;
+            Logger.warn('sched:' + task.id, e);
+            CircuitBreaker.record();
+            if (task.errorCount > CONST.TASK_MAX_CONSECUTIVE_ERRORS) {
+                if (this._isCurrent(task)) this.unregister(task.id);
+            }
         }
-        task._compensateCount = 0;
     },
 
     _tick(now) {
@@ -216,27 +200,22 @@ export const Scheduler = {
         const telemetryEnabled = cfg.telemetry.enabled;
         const vis = Utils.visible();
         const bgMult = cfg.perf.adaptive ? (vis ? cfg.perf.foregroundMultiplier : cfg.perf.backgroundMultiplier) : 1;
-        const cpuMult = (cfg.scheduler.fps && PerfState.cpuLoad > cfg.scheduler.highLoadThreshold) ? 2 : 1;
+        const cpuMult = (cfg.scheduler.adaptive && cfg.scheduler.fps && PerfState.cpuLoad > cfg.scheduler.highLoadThreshold) ? 2 : 1;
         const budgetMs = vis ? LIMITS.SCHEDULER_TICK_BUDGET_MS : LIMITS.SCHEDULER_TICK_BUDGET_MS * 2;
 
         while (!this._paused && this._heap.length > 0 && this._heap[0].nextRun <= now) {
             const task = this._heapPop();
             if (!task) break;
 
-            const skipForVisibility = vis ? task.foregroundSkip : task.backgroundSkip;
-            if (skipForVisibility && !task.critical) {
-                task.nextRun = now + this._interval(task) * bgMult * this.scale;
-                this._heapPush(task);
-                continue;
-            }
-
             this._current = task;
             try { this._runTask(task, now, telemetryEnabled); }
             finally { this._current = null; }
-            if (task.paused || !this._isCurrent(task)) continue;
+            if (!this._eligible(task) || !this._isCurrent(task)) continue;
 
-            const effectiveMult = (task.critical && cfg.scheduler.priorityBoost) ? 1 : bgMult;
-            task.nextRun = now + this._interval(task) * effectiveMult * cpuMult * this.scale;
+            const boosted = task.critical && cfg.scheduler.priorityBoost;
+            const scale = cfg.scheduler.adaptive ? this.scale : 1;
+            const multiplier = boosted ? 1 : bgMult * cpuMult * scale;
+            task.nextRun = now + Math.min(2147483647, this._interval(task) * multiplier);
             this._heapPush(task);
 
             if (!task.critical && Clock.mono() - t0 > budgetMs) break;
@@ -252,7 +231,7 @@ export const Scheduler = {
         const now = Clock.mono();
         const visible = Utils.visible();
         const due = this._heap[0].nextRun;
-        const wakeAt = visible ? due : Math.min(due, now + getConfig().scheduler.background);
+        const wakeAt = due;
         if (this._rafId !== null || this._wakeAt === wakeAt) return;
         clearTimeout(this._timerId);
         this._timerId = null;
@@ -294,6 +273,7 @@ export const Scheduler = {
         this._stopLoop();
         this._heap.length = 0;
         this._taskMap.clear();
+        this._active = this._hasMedia = false;
     },
 
     destroy() { this.stop(); },

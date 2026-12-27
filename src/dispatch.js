@@ -1,26 +1,27 @@
 import { LIMITS, getConfig } from './config.js';
 import { APS, CONST, Clock, MEDIA_STATE, THRESHOLDS, TIMING } from './core.js';
 import { MediaStore } from './events.js';
-import { CircuitBreaker, Logger, Utils } from './runtime.js';
+import { CircuitBreaker, Logger, RuntimeState, Utils } from './runtime.js';
 
 export const RecoveryThrottle = {
     _state: new WeakMap(),
-    canAttempt(media) {
+    canAttempt(media) { return this.remaining(media) <= 0; },
+    remaining(media) {
         const s = this._state.get(media);
-        if (!s) return true;
+        if (!s) return 0;
         const backoff = Math.min(
-            THRESHOLDS.RECOVERY_THROTTLE_MAX,
+            getConfig().recovery.maxBackoff,
             THRESHOLDS.RECOVERY_THROTTLE_BASE * Math.pow(2, s.count));
-        return Clock.wall() - s.lastAttempt >= backoff;
+        return Math.max(0, s.lastAttempt + backoff - Clock.mono());
     },
     recordAttempt(media) {
         const s = this._state.get(media) || { count: 0, lastAttempt: 0 };
         s.count++;
-        s.lastAttempt = Clock.wall();
+        s.lastAttempt = Clock.mono();
         this._state.set(media, s);
     },
     recordSuccess(media) {
-        this._state.set(media, { count: 0, lastAttempt: Clock.wall() });
+        this._state.set(media, { count: 0, lastAttempt: Clock.mono() });
     },
     reset(media) { this._state.delete(media); },
 
@@ -57,8 +58,8 @@ export const RecoveryBudget = {
     _totalAttempts: 0,
 
     take() {
-        const now = Clock.wall();
-        if (now - this._windowStart >= CONST.RECOVERY_BUDGET_WINDOW_MS) {
+        const now = Clock.mono();
+        if (!this._totalAttempts || now - this._windowStart >= CONST.RECOVERY_BUDGET_WINDOW_MS) {
             this._windowStart = now;
             this._totalAttempts = 0;
         }
@@ -76,7 +77,6 @@ export function enqueueRecovery(ins, reason, priorityOverride) {
     if (!ins || !ins.media) return;
     if (ins.state === MEDIA_STATE.DESTROYED) return;
     if (ins.userPaused) return;
-    if (!RecoveryThrottle.canAttempt(ins.media)) return;
     if (APS.destroyed || !getConfig().recovery.enabled) return;
     if (!RECOVERY_REASONS.has(reason)) {
         Logger.warn('Unknown recovery reason, remapping:', reason);
@@ -95,8 +95,10 @@ export const RecoveryDispatcher = {
     _inflight: new Map(),
     _flushScheduled: false,
     _flushing: false,
+    _retryTimer: null, _retryAt: Infinity,
     _stopped: false,
     _executor: null,
+    _admit: null,
 
     hasAttempt(media) { return this._tokens.has(media); },
     track(media, token) { this._tokens.set(media, token); },
@@ -119,12 +121,16 @@ export const RecoveryDispatcher = {
     clearPause(media) {
         clearTimeout(this._delays.get(media));
         this._delays.delete(media);
-        if (this._queue.get(media)?.reason === RecoveryReason.AUTO_PAUSE) this._queue.delete(media);
+        const reason = this._queue.get(media)?.reason;
+        if (reason === RecoveryReason.AUTO_PAUSE || reason === RecoveryReason.BACKGROUND)
+            this._queue.delete(media);
+        if (!this._queue.size) this._clearRetry();
     },
 
     cancel(media) {
         this.clearPause(media);
         this._queue.delete(media);
+        if (!this._queue.size) this._clearRetry();
         this._tokens.get(media)?.cancel();
     },
 
@@ -138,11 +144,11 @@ export const RecoveryDispatcher = {
     enqueue(instance, reason, priority = 0) {
         if (this._stopped || APS.destroyed || !instance?.media) return;
         if (instance.state === MEDIA_STATE.DESTROYED) return;
-        if (instance.userPaused) return;
+        if (instance.userPaused || !RuntimeState.online) return;
         if (this._inflight.has(instance.media)) return;
         const existing = this._queue.get(instance.media);
         if (existing && existing.priority >= priority) return;
-        const now = Clock.wall();
+        const now = Clock.mono();
         this._queue.set(instance.media, { instance, reason, priority,
             ts: existing?.ts ?? now, agedAt: existing?.agedAt ?? now });
         this._scheduleFlush();
@@ -157,8 +163,28 @@ export const RecoveryDispatcher = {
         });
     },
 
+    // One wake-up covers all players delayed by per-player or global limits.
+    _defer(ms) {
+        const floor = Utils.visible() ? getConfig().scheduler.foreground : getConfig().scheduler.background;
+        const delay = Math.max(floor, Math.ceil(ms));
+        const deadline = Clock.mono() + delay;
+        if (deadline >= this._retryAt) return;
+        this._clearRetry();
+        this._retryAt = deadline;
+        this._retryTimer = setTimeout(() => {
+            this._retryTimer = null;
+            this._retryAt = Infinity;
+            this._flush();
+        }, delay);
+    },
+    _clearRetry() {
+        clearTimeout(this._retryTimer);
+        this._retryTimer = null;
+        this._retryAt = Infinity;
+    },
+
     _orderedRequests() {
-        const now = Clock.wall();
+        const now = Clock.mono();
         const items = [...this._queue.values()];
         for (const item of items) {
             if (now - item.agedAt >= TIMING.PRIORITY_AGE_INTERVAL &&
@@ -195,7 +221,7 @@ export const RecoveryDispatcher = {
     _flush() {
         if (this._flushing || this._stopped || APS.destroyed) return;
         if (!getConfig().recovery.enabled) { this.clear(); return; }
-        if (!this._executor || !this._queue.size ||
+        if (!RuntimeState.online || !this._executor || !this._queue.size ||
             this._inflight.size >= LIMITS.RECOVERY_MAX_CONCURRENT || !CircuitBreaker.canRequest()) return;
         this._flushing = true;
         try {
@@ -208,41 +234,43 @@ export const RecoveryDispatcher = {
                     instance.ac?.signal.aborted || !media.isConnected || media.error ||
                     (media.ended && !getConfig().recovery.recoverEnded) ||
                     (reason === RecoveryReason.AUTO_PAUSE && !media.paused) ||
-                    this._inflight.has(media) || !RecoveryThrottle.canAttempt(media)) {
+                    (reason === RecoveryReason.BACKGROUND && !media.paused) ||
+                    this._inflight.has(media) || this.hasAttempt(media) ||
+                    (this._admit && !this._admit(instance, reason))) {
                     this._queue.delete(media);
                     continue;
                 }
-                if (this._inflight.size >= LIMITS.RECOVERY_MAX_CONCURRENT ||
-                    !CircuitBreaker.canRequest() || !RecoveryBudget.take()) break;
+                const delay = RecoveryThrottle.remaining(media);
+                if (delay > 0) { this._defer(delay); continue; }
+                if (this._inflight.size >= LIMITS.RECOVERY_MAX_CONCURRENT || !CircuitBreaker.canRequest()) break;
+                if (!RecoveryBudget.take()) {
+                    this._defer(RecoveryBudget._windowStart + CONST.RECOVERY_BUDGET_WINDOW_MS - Clock.mono());
+                    break;
+                }
                 if (!CircuitBreaker.allowRequest()) break;
                 this._start(instance, reason);
             }
         } finally {
             this._flushing = false;
+            if (!this._queue.size) this._clearRetry();
         }
     },
 
     flush() { this._flush(); },
     clear() {
         this._queue.clear();
+        this._clearRetry();
         for (const timer of this._delays.values()) clearTimeout(timer);
         this._delays.clear();
     },
-    stop() { this._stopped = true; this.cancelAll(); this._executor = null; },
+    stop() { this._stopped = true; this.cancelAll(); this._executor = this._admit = null; },
     get size() { return this._queue.size; },
     get pending() { return this._inflight.size; }
 };
 
-export function recoverActive() {
-    const ins = MediaStore.getActive();
-    if (ins?.state === MEDIA_STATE.PAUSED_AUTO && !ins.userPaused && ins.media.paused) {
-        enqueueRecovery(ins, RecoveryReason.BACKGROUND);
-    }
-}
-
 export function recoverAll() {
     for (const ins of MediaStore.list()) {
-        if (ins.state === MEDIA_STATE.PAUSED_AUTO && !ins.userPaused &&
+        if (ins.state === MEDIA_STATE.PAUSED_AUTO && ins.media.paused && !ins.userPaused &&
             !RecoveryDispatcher.isInflight(ins.media)) {
             enqueueRecovery(ins, RecoveryReason.BACKGROUND);
         }

@@ -1,6 +1,6 @@
 import { SitePluginRegistry } from './adapters.js';
 import { getConfig } from './config.js';
-import { APSError, THRESHOLDS, TIMING } from './core.js';
+import { THRESHOLDS, TIMING } from './core.js';
 import { RecoveryLevel, RecoveryReason } from './dispatch.js';
 import { LearningEngine } from './learning.js';
 import { Logger, Native, Utils } from './runtime.js';
@@ -9,7 +9,27 @@ import { StreamEngine } from './streams.js';
 export const RecoveryStrategyRegistry = {
     _strategies: [],
     _chainCache: null,
+    rebuild() {
+        const custom = this._strategies.filter(strategy => !strategy.builtin);
+        const chain = new Set(getConfig().recovery.strategyChain);
+        const escalation = new Set(Object.values(ESCALATION_MAP));
+        const names = new Set([...chain, ...Object.keys(STRATEGY_DEFINITIONS)]);
+        this._strategies = custom;
+        for (const name of names) {
+            if (!Object.hasOwn(STRATEGY_DEFINITIONS, name) || custom.some(s => s.name === name)) continue;
+            if (escalation.has(name) && !chain.has(name)) continue;
+            const { fn, opts } = STRATEGY_DEFINITIONS[name];
+            const priority = chain.has(name) ? opts.priority :
+                Math.max(1, opts.priority - THRESHOLDS.STRATEGY_FALLBACK_PRIORITY_PENALTY);
+            this._strategies.push({ name, fn, ...opts, priority, effectivePriority: priority, builtin: true });
+        }
+        this._sort();
+    },
     register(name, fn, { priority = 0, condition = null } = {}) {
+        if (typeof name !== 'string' || !name.trim() || name.length > 100 || typeof fn !== 'function' ||
+            !Number.isFinite(priority) || (condition !== null && typeof condition !== 'function'))
+            throw new TypeError('Invalid recovery strategy');
+        this.unregister(name);
         this._strategies.push({ name, fn, priority, effectivePriority: priority, condition });
         this._sort();
     },
@@ -30,7 +50,6 @@ export const RecoveryStrategyRegistry = {
         this._sort();
         Logger.log('strategy chain reweighted', this.chain().map(s => s.name));
     },
-    clearAll() { this._strategies = []; this._chainCache = null; }
 };
 
 export const ESCALATION_MAP = Object.freeze({
@@ -108,7 +127,7 @@ export const STRATEGY_DEFINITIONS = {
             finally { if (token?.cancelled || ins.media.paused) { try { ins.media.muted = old; } catch (_) {} } }
             return false;
         },
-        opts: { priority: 70 }
+        opts: { priority: 70, condition: ins => getConfig().recovery.mutedFallback && !ins.media.muted }
     },
     native: {
         fn: async (ins, _reason, token) => {
@@ -150,7 +169,8 @@ export const STRATEGY_DEFINITIONS = {
         fn: async (ins, _reason, token) => {
             const media = ins.media;
             const src = media.currentSrc || media.src;
-            if (!src) return false;
+            if (!src || !media.getAttribute('src') || media.srcObject || StreamEngine.isMSE(media)) return false;
+            const position = media.currentTime;
             token?.throwIfCancel();
             ins._reloading = true;
             try {
@@ -160,21 +180,23 @@ export const STRATEGY_DEFINITIONS = {
                 if (media.getAttribute('src') || media.srcObject) return false;
                 media.src = src;
                 token?.throwIfCancel();
+                Native.safeLoad(media);
+                await Utils.sleep(TIMING.HARD_RELOAD_LOAD_WAIT, token);
+                token?.throwIfCancel();
+                if (media.srcObject || media.src !== src) return false;
+                if (position > 0) Utils.safeSilent(() => { media.currentTime = position; });
             } finally { ins._reloading = false; }
-            Native.safeLoad(media);
-            await Utils.sleep(TIMING.HARD_RELOAD_LOAD_WAIT, token);
-            token?.throwIfCancel();
             return tryPlay(ins, token);
         },
         opts: {
             priority: 30,
-            condition: (ins) => !StreamEngine.isMSE(ins.media)
+            condition: ({ media }) => !media.srcObject && !!media.getAttribute('src') && !StreamEngine.isMSE(media)
         }
     }
 };
 
 export const RecoveryPlanner = {
-    plan(ins, reason) {
+    plan(reason) {
         const cfg = getConfig();
         let base = cfg.recovery.delay;
         if (reason === RecoveryReason.BUFFER_LOW || reason === RecoveryReason.BUFFER) base = 800;
@@ -184,26 +206,6 @@ export const RecoveryPlanner = {
         if (reason === RecoveryReason.STALL) base = 600;
         const conf = LearningEngine.confidence(location.hostname, reason);
         if (conf < THRESHOLDS.VERY_LOW_CONFIDENCE) base *= 2;
-        return { reason, delay: base, muteFallback: !ins.media.muted };
-    }
-};
-
-export const RetryStrategy = {
-    async execute(task, policy = {}, token = null) {
-        const maxRetry = policy.retry || getConfig().recovery.retry;
-        let lastError;
-        for (let i = 0; i < maxRetry; i++) {
-            if (token?.cancelled) throw new APSError('cancelled', { code: 'E_CANCELLED' });
-            try { return await task(i); }
-            catch (e) {
-                lastError = e;
-                if (token?.cancelled) throw new APSError('cancelled', { code: 'E_CANCELLED' });
-                if (i < maxRetry - 1) {
-                    const delay = Math.min(TIMING.RETRY_MAX_DELAY, TIMING.RETRY_BASE_MS * Math.pow(2, i));
-                    await Utils.sleep(delay, token);
-                }
-            }
-        }
-        throw lastError;
+        return { reason, delay: base };
     }
 };

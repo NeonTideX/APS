@@ -1,7 +1,7 @@
 import { LIMITS, getConfig } from './config.js';
-import { APS, APS_EVENTS, CONST, Clock, MEDIA_STATE, THRESHOLDS, TIMING } from './core.js';
-import { RecoveryDispatcher, RecoveryReason, enqueueRecovery, recoverActive } from './dispatch.js';
-import { MediaStore } from './events.js';
+import { APS, APS_EVENTS, Clock, MEDIA_STATE, THRESHOLDS, TIMING } from './core.js';
+import { RecoveryDispatcher, RecoveryReason, enqueueRecovery } from './dispatch.js';
+import { EventBus, MediaStore } from './events.js';
 import { Logger, RuntimeState, Utils } from './runtime.js';
 import { PageScope } from './scope.js';
 
@@ -9,36 +9,33 @@ export const VisibilityShield = {
     _hiddenSince: 0,
 
     init() {
-        const { shield } = getConfig();
-        if (!shield.visibility) return;
         const intercept = event => {
-            if (getConfig().shield.stopPropagation === 'aggressive') event.stopImmediatePropagation();
+            if (MediaStore.size && getConfig().shield.visibility && getConfig().shield.stopPropagation === 'aggressive') event.stopImmediatePropagation();
         };
         PageScope.listen(document, 'visibilitychange', event => {
             if (Utils.visible()) {
                 if (this._hiddenSince && Clock.wall() - this._hiddenSince > TIMING.LONG_HIDDEN_THRESHOLD)
                     BackgroundShield.onLongHiddenReturn();
                 this._hiddenSince = 0;
-                MediaStore.emitPageEvent(APS_EVENTS.PAGE_VISIBLE, {});
-                PageScope.defer('visibility', recoverActive, TIMING.VISIBILITY_RECOVER_DELAY);
+                EventBus.emit(APS_EVENTS.PAGE_VISIBLE, {});
             } else {
                 this._hiddenSince = Clock.wall();
                 intercept(event);
-                MediaStore.emitPageEvent(APS_EVENTS.PAGE_HIDDEN, {});
+                EventBus.emit(APS_EVENTS.PAGE_HIDDEN, {});
             }
         });
         for (const type of ['freeze', 'pagehide']) PageScope.listen(document, type, intercept);
-        if (!shield.focus) return;
+
         PageScope.listen(window, 'focus', () => {
             Utils.invalidateVisibility();
             RuntimeState.visible = Utils.visible();
-            MediaStore.emitPageEvent(APS_EVENTS.PAGE_FOCUS, {});
+            EventBus.emit(APS_EVENTS.PAGE_FOCUS, {});
         });
         PageScope.listen(window, 'blur', event => {
             Utils.invalidateVisibility();
             RuntimeState.visible = Utils.visible();
-            if (!RuntimeState.visible) intercept(event);
-            MediaStore.emitPageEvent(APS_EVENTS.PAGE_BLUR, {});
+            if (!RuntimeState.visible && getConfig().shield.focus) intercept(event);
+            EventBus.emit(APS_EVENTS.PAGE_BLUR, {});
         });
     }
 };
@@ -46,7 +43,7 @@ export const VisibilityShield = {
 export const BackgroundShield = {
     worker: null, audioCtx: null, osc: null, lockResolve: null, active: false,
     _workerUrl: null,
-    _lockInterval: null,
+    _session: null,
     _lockSafetyTimer: null,
     _resumeHandler: null,
     _resumeEvents: ['click', 'touchstart', 'pointerdown'],
@@ -54,12 +51,12 @@ export const BackgroundShield = {
     _audioTimedOut: false,
     _lastWorkerFlush: 0,
     _fallbackTimer: null,
-    _lockResolved: false,
 
     start() {
         const cfg = getConfig();
-        if (!cfg.background.enabled || this.active) return;
+        if (APS.destroyed || !cfg.background.enabled || this.active) return;
         this.active = true;
+        this._session = new AbortController();
         if (cfg.background.worker) this._startWorker();
         if (cfg.background.silentAudio) this._startSilentAudio();
         if (cfg.background.navigatorLock) this._acquireLock();
@@ -68,37 +65,25 @@ export const BackgroundShield = {
 
     stop() {
         this.active = false;
-        if (this.worker) {
-            this.worker.onmessage = null;
-            this.worker.terminate();
-            this.worker = null;
-            if (this._workerUrl) { URL.revokeObjectURL(this._workerUrl); this._workerUrl = null; }
-        }
+        this._session?.abort();
+        this._session = null;
+        this._stopWorker();
+        this._audioTimedOut = false;
         if (this._fallbackTimer) { clearInterval(this._fallbackTimer); this._fallbackTimer = null; }
         if (this.osc) { Utils.safe(() => this.osc.stop(), 'osc-stop'); this.osc = null; }
-        if (this.audioCtx) { Utils.safe(() => this.audioCtx.close(), 'ctx-close'); this.audioCtx = null; }
+        if (this.audioCtx) { Utils.safeAsync(() => this.audioCtx.close(), 'ctx-close'); this.audioCtx = null; }
         this._removeResumeListeners();
-        if (this._lockInterval) { clearInterval(this._lockInterval); this._lockInterval = null; }
-        if (this.lockResolve && !this._lockResolved) {
-            this._lockResolved = true;
-            this.lockResolve();
-            this.lockResolve = null;
-        }
+        this.lockResolve?.();
+        this.lockResolve = null;
         if (this._lockSafetyTimer) { clearTimeout(this._lockSafetyTimer); this._lockSafetyTimer = null; }
         if (this._audioTimeout) { clearTimeout(this._audioTimeout); this._audioTimeout = null; }
     },
 
     onLongHiddenReturn() {
         if (!this.active) return;
-        if (this._audioTimedOut) {
-            Logger.log('BackgroundShield: rebuilding AudioContext after timeout');
+        if (this._audioTimedOut || this.audioCtx?.state === 'closed') {
             this._audioTimedOut = false;
-            this.audioCtx = null;
-            this.osc = null;
-            this._startSilentAudio();
-        } else if (this.audioCtx && this.audioCtx.state === 'closed') {
-            this.audioCtx = null;
-            this.osc = null;
+            this.audioCtx = this.osc = null;
             this._startSilentAudio();
         }
     },
@@ -112,7 +97,7 @@ export const BackgroundShield = {
     },
 
     _workerTick() {
-        if (!this.active || APS.destroyed) return;
+        if (!this.active || APS.destroyed || RuntimeState.visible) return;
         const now = Clock.wall();
         if (now - this._lastWorkerFlush < TIMING.WORKER_FLUSH_THROTTLE) return;
         this._lastWorkerFlush = now;
@@ -128,28 +113,33 @@ export const BackgroundShield = {
         RecoveryDispatcher.flush();
     },
 
+    _stopWorker() {
+        if (this.worker) {
+            this.worker.onmessage = this.worker.onerror = null;
+            this.worker.terminate();
+            this.worker = null;
+        }
+        if (this._workerUrl) URL.revokeObjectURL(this._workerUrl);
+        this._workerUrl = null;
+    },
+
     _startWorker() {
-        const cfg = getConfig();
-        Utils.safe(() => {
-            const ping = Math.max(THRESHOLDS.WORKER_PING_MIN,
-                Math.min(THRESHOLDS.WORKER_PING_MAX, cfg.background.workerPing | 0));
-            const code = 'let timer=null;self.onmessage=e=>{if(e.data==="start")timer=setInterval(()=>postMessage("tick"),' +
-                ping + ');if(e.data==="stop")clearInterval(timer);};';
-            const blob = new Blob([code], { type: 'application/javascript' });
-            const url = URL.createObjectURL(blob);
-            this._workerUrl = url;
-            try {
-                this.worker = new Worker(url);
-            } catch (e) {
-                Logger.warn('Worker blocked (CSP?), falling back to setInterval');
-                URL.revokeObjectURL(url);
-                this._workerUrl = null;
-                this._fallbackTimer = setInterval(() => this._workerTick(), ping);
-                return;
-            }
-            this.worker.onmessage = () => this._workerTick();
-            this.worker.postMessage('start');
-        }, 'bg-worker');
+        const ping = Math.max(THRESHOLDS.WORKER_PING_MIN,
+            Math.min(THRESHOLDS.WORKER_PING_MAX, getConfig().background.workerPing));
+        const { signal } = this._session;
+        const fallback = () => {
+            if (signal.aborted || this._fallbackTimer) return;
+            this._stopWorker();
+            this._fallbackTimer = setInterval(() => this._workerTick(), ping);
+        };
+        try {
+            const blob = new Blob(['setInterval(() => postMessage(0), ' + ping + ')'],
+                { type: 'application/javascript' });
+            this._workerUrl = URL.createObjectURL(blob);
+            this.worker = new Worker(this._workerUrl);
+            this.worker.onmessage = () => { if (!signal.aborted) this._workerTick(); };
+            this.worker.onerror = fallback;
+        } catch { fallback(); }
     },
 
     _startSilentAudio() {
@@ -172,7 +162,7 @@ export const BackgroundShield = {
             this._audioTimeout = setTimeout(() => {
                 this._removeResumeListeners();
                 this._audioTimeout = null;
-                Utils.safe(() => ctx.close(), 'audio-timeout-close');
+                Utils.safeAsync(() => ctx.close(), 'audio-timeout-close');
                 this.audioCtx = null;
                 this._audioTimedOut = true;
                 Logger.log('Silent audio: timeout, AudioContext closed');
@@ -181,7 +171,7 @@ export const BackgroundShield = {
     },
 
     _initAudioOsc(ctx) {
-        if (!this.active) return;
+        if (!this.active || ctx !== this.audioCtx || ctx.state === 'closed') return;
         this.osc = ctx.createOscillator();
         const gain = ctx.createGain();
         gain.gain.value = LIMITS.SILENT_AUDIO_GAIN;
@@ -191,39 +181,16 @@ export const BackgroundShield = {
     },
 
     _acquireLock() {
-        this._lockResolved = false;
+        const { signal } = this._session;
         Utils.safeAsync(async () => {
             if (!navigator.locks) return;
-            const hasRecoverable = () => MediaStore.list().some(i =>
-                i.state !== MEDIA_STATE.DESTROYED && !i.media.ended && !i.media.error);
-            await navigator.locks.request(Utils.randomId() + '_keepalive', { mode: 'shared' }, () =>
-                new Promise(resolve => {
-                    if (!this.active) { resolve(); return; }
+            await navigator.locks.request(Utils.randomId() + '_keepalive', { mode: 'shared', signal }, () => {
+                if (signal.aborted) return;
+                return new Promise(resolve => {
                     this.lockResolve = resolve;
-                    const safeResolve = () => {
-                        if (this._lockResolved) return;
-                        this._lockResolved = true;
-                        resolve();
-                        this.lockResolve = null;
-                    };
-                    const check = () => {
-                        if (!this.active || !hasRecoverable()) {
-                            clearInterval(this._lockInterval);
-                            this._lockInterval = null;
-                            if (this._lockSafetyTimer) {
-                                clearTimeout(this._lockSafetyTimer);
-                                this._lockSafetyTimer = null;
-                            }
-                            safeResolve();
-                        }
-                    };
-                    this._lockInterval = setInterval(check, CONST.LOCK_CHECK_INTERVAL);
-                    this._lockSafetyTimer = setTimeout(() => {
-                        clearInterval(this._lockInterval);
-                        this._lockInterval = null;
-                        safeResolve();
-                    }, TIMING.LOCK_MAX_HOLD);
-                }));
+                    this._lockSafetyTimer = setTimeout(resolve, TIMING.LOCK_MAX_HOLD);
+                });
+            }).catch(error => { if (!signal.aborted) throw error; });
         }, 'bg-lock');
     }
 };
@@ -259,13 +226,6 @@ export const WakeLockManager = {
         const lock = this.lock;
         this.lock = null;
         if (lock) Utils.safeAsync(() => lock.release(), 'wake-release');
-    },
-
-    initVisibilityListener() {
-        PageScope.listen(document, 'visibilitychange', () => {
-            if (Utils.visible()) this.monitor();
-            else this.release();
-        });
     },
 
     stop() { this.release(); },

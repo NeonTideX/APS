@@ -1,0 +1,43 @@
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  width: 344px;
+  padding: 20px;
+  font: 14px/1.45 system-ui, sans-serif;
+  color: #142f29;
+  background: #f7f9f4;
+}
+header, .setting, button, .eyebrow { display: flex; align-items: center }
+header { gap: 10px; margin-bottom: 20px }
+h1, h2, p { margin: 0 }
+h1 { font-size: 17px; letter-spacing: -.5px; font-weight: 680 }
+#version { margin-left: auto; font-size: 12px; color: #567168; font-variant-numeric: tabular-nums }
+section {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  border-radius: 17px;
+  background: linear-gradient(110deg, #123b34 25%, #1d4e42);
+  color: white;
+  padding: 19px 18px 20px;
+}
+.eyebrow { color: #daede4; font-weight: 650; letter-spacing: 1.65px; font-size: 10px; gap: 8px }
+#light { width: 7px; height: 7px; border-radius: 100%; background: #b7c8c0 }
+h2 { font-weight: 610; font-size: 25px; letter-spacing: -.8px; margin: 13px 0 1px }
+#count { font-size: 13px; color: #c1d9cf }
+.wave { width: 112px; position: absolute; right: 4px; top: 10px; color: #7bac99; opacity: .43; z-index: -1 }
+[data-state="playing"] .wave, [data-state="recovering"] .wave { color: #bcf68d; opacity: .94 }
+[data-state="playing"] #light { background: #bcf68d }
+[data-state="recovering"] #light { background: #ffce8d }
+.setting { justify-content: space-between; padding: 20px 2px; gap: 8px }
+.setting p, #notice { font-size: 12px; color: #566a63; margin-top: 3px }
+strong { font-size: 14px; font-weight: 640 }
+button { border: none; cursor: pointer; color: inherit; padding: 0; font: inherit }
+button:focus-visible { outline: 3px solid #4176e4; outline-offset: 3px }
+button:disabled { opacity: .48; cursor: default }
+#toggle { background: #80968e; width: 42px; height: 24px; padding: 3px; border-radius: 20px }
+#toggle::after { content: ''; width: 18px; height: 18px; border-radius: 50%; background: white }
+#toggle[aria-checked="true"] { background: #197052; justify-content: flex-end }
+#scan { width: 100%; height: 41px; background: #e3ede5; border-radius: 11px; gap: 9px; justify-content: center; font-weight: 600 }
+#scan:enabled:hover { background: #d3e6db }
+#notice:not(:empty) { margin-top: 12px; text-align: center }

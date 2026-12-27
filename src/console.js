@@ -19,7 +19,7 @@ import { RecoveryStrategyRegistry } from './strategies.js';
 import { BufferPredictor, HLSShield, StreamEngine } from './streams.js';
 import { Telemetry } from './telemetry.js';
 
-export function mountDebugAPI(configureRuntime, rebuildStrategies) {
+export function mountDebugAPI(configureRuntime, resetConfigPath) {
 
     function resolveMedia(media) {
         if (typeof media !== 'string') return media;
@@ -101,7 +101,7 @@ export function mountDebugAPI(configureRuntime, rebuildStrategies) {
         idleTasks() {
             const result = [];
             for (const [, t] of Scheduler.tasks) {
-                if (t.foregroundSkip) result.push({ id: t.id, interval: t.interval });
+                if (!Scheduler._eligible(t)) result.push({ id: t.id, interval: Scheduler._interval(t) });
             }
             return result;
         },
@@ -142,8 +142,8 @@ export function mountDebugAPI(configureRuntime, rebuildStrategies) {
             if (!ins) return null;
             const buffer = StreamEngine.bufferAhead(m);
             const velocity = BufferPredictor.velocity(ins);
-            const willStall = BufferPredictor.predict(ins, buffer);
-            return { buffer: buffer.toFixed(2) + 's', velocity: velocity.toFixed(3) + ' B/s', willStall };
+            const willStall = BufferPredictor.low(ins, buffer);
+            return { buffer: buffer.toFixed(2) + 's', velocity: velocity.toFixed(3) + ' s/s', willStall };
         },
         configDirtyPaths()  { return ConfigStore.dirtyPaths; },
         recoveryThrottle(media) {
@@ -151,7 +151,7 @@ export function mountDebugAPI(configureRuntime, rebuildStrategies) {
             if (!m) return null;
             return RecoveryThrottle.getState(m);
         },
-        activeStateTimers() { return StateMachine._activeTimerIds.size; },
+        activeStateTimers() { return StateMachine.timerCount; },
 
         /* ── Recovery diagnostics ───────────────────────────────────── */
         recoveryBudget() {
@@ -186,7 +186,7 @@ export function mountDebugAPI(configureRuntime, rebuildStrategies) {
             }
         },
         clearTelemetry()    { Telemetry.clear(); },
-        rebuildStrategyChain() { rebuildStrategies(); return 'Strategy chain rebuilt'; },
+        rebuildStrategyChain() { RecoveryStrategyRegistry.rebuild(); return 'Strategy chain rebuilt'; },
         resyncClock()       { Clock.resync(); return 'Clock resynced, drift: ' + Clock.drift().toFixed(1) + 'ms'; },
         cancelRecovery(src) {
             let count = 0;
@@ -203,7 +203,7 @@ export function mountDebugAPI(configureRuntime, rebuildStrategies) {
             return 'Cache pruned, size: ' + RuntimeState.cacheSize;
         },
         resetConfigPath(path) {
-            ConfigStore.resetPath(path);
+            resetConfigPath(path);
             return 'Config path "' + path + '" reset to default';
         },
         resetCircuitBreaker() { CircuitBreaker.reset(); return 'Circuit breaker reset'; },
@@ -240,7 +240,8 @@ export function mountDebugAPI(configureRuntime, rebuildStrategies) {
         version: APS.version,
         get config() { return getConfig(); },
         configure(patch, opts) { return configureRuntime(patch, opts); },
-        debug: debugQueries,
+        debug: Object.fromEntries(Object.entries(debugQueries).map(([name, query]) =>
+            [name, (...args) => structuredClone(query(...args))])),
         control: debugControls,
         rules: PluginHotReload,
         strategies: {

@@ -1,5 +1,5 @@
 import { DEFAULTS, getConfig } from './config.js';
-import { APS, APSError, APS_EVENTS, APS_LIFECYCLE, CONST, Clock, LOG_LEVEL, LRUCache, MEDIA_STATE, RingHistory, TIMING } from './core.js';
+import { APS, APSError, APS_EVENTS, APS_LIFECYCLE, CONST, Clock, LRUCache, MEDIA_STATE, RingHistory, TIMING } from './core.js';
 
 export const ServiceContainer = {
     // Modules own their lifetimes. This map exposes the initialized services
@@ -11,40 +11,21 @@ export const ServiceContainer = {
     get names() { return [...this._services.keys()]; }
 };
 
-class ScopedLogger {
-    constructor(tag, getLevel) { this._tag = tag; this._getLevel = getLevel; }
-    trace(...a){ if(this._getLevel()>=LOG_LEVEL.TRACE) console.debug(this._tag,...a); }
-    debug(...a){ if(this._getLevel()>=LOG_LEVEL.DEBUG) console.debug(this._tag,...a); }
-    log(...a)  { if(this._getLevel()>=LOG_LEVEL.LOG)   console.log(this._tag,...a); }
-    info(...a) { if(this._getLevel()>=LOG_LEVEL.INFO)  console.info(this._tag,...a); }
-    warn(...a) { if(this._getLevel()>=LOG_LEVEL.WARN)  console.warn(this._tag,...a); }
-    error(...a){ if(this._getLevel()>=LOG_LEVEL.ERROR) console.error(this._tag,...a); }
+function createLogger(prefix) {
+    const debug = (method, args) => {
+        if (getConfig().debug) console[method](prefix, ...args);
+    };
+    return {
+        trace(...args) { debug('debug', args); },
+        debug(...args) { debug('debug', args); },
+        log(...args) { debug('log', args); },
+        info(...args) { debug('info', args); },
+        warn(...args) { console.warn(prefix, ...args); },
+        error(...args) { console.error(prefix, ...args); }
+    };
 }
 
-export const Logger = {
-    prefix: '[APS23]', _scopeId: 0,
-    get _level() {
-        const d = getConfig().debug;
-        if (d === false || d === 'none') return LOG_LEVEL.WARN;
-        if (d === true || d === 'trace') return LOG_LEVEL.TRACE;
-        if (d === 'debug') return LOG_LEVEL.DEBUG;
-        if (d === 'info') return LOG_LEVEL.INFO;
-        if (d === 'log') return LOG_LEVEL.LOG;
-        return LOG_LEVEL.WARN;
-    },
-    scope(label) {
-        const id = ++this._scopeId;
-        const tag = this.prefix + ' [' + id + ':' + label + ']';
-        const self = this;
-        return new ScopedLogger(tag, () => self._level);
-    },
-    trace(...a){ if(this._level>=LOG_LEVEL.TRACE) console.debug(this.prefix,'[TRC]',...a); },
-    debug(...a){ if(this._level>=LOG_LEVEL.DEBUG) console.debug(this.prefix,'[DBG]',...a); },
-    log(...a)  { if(this._level>=LOG_LEVEL.LOG)   console.log(this.prefix,...a); },
-    info(...a) { if(this._level>=LOG_LEVEL.INFO)  console.info(this.prefix,...a); },
-    warn(...a) { if(this._level>=LOG_LEVEL.WARN)  console.warn(this.prefix,...a); },
-    error(...a){ if(this._level>=LOG_LEVEL.ERROR) console.error(this.prefix,...a); }
-};
+export const Logger = createLogger('[APS23]');
 
 export const CacheManager = {
     _caches: new LRUCache(DEFAULTS.limits.cacheMaxSize),
@@ -57,167 +38,61 @@ export const RuntimeState = {
     visible:true, started:false, errors:0, circuitOpen:false,
     online: typeof navigator !== 'undefined' ? navigator.onLine : true,
     get lifecycle(){ return APS.lifecycle; }, set lifecycle(v){ APS.lifecycle = v; },
-    setCache(k,v,t){ CacheManager.set(k,v,t); }, getCache(k){ return CacheManager.get(k); },
-    invalidate(k){ CacheManager.invalidate(k); }, invalidateAll(){ CacheManager.invalidateAll(); },
+    invalidateAll() { CacheManager.invalidateAll(); },
     pruneCaches(){ CacheManager.pruneExpired(); }, get cacheSize(){ return CacheManager.size; }
 };
 
+// Startup is synchronous. The declared order is also the order in which
+// prerequisites become available. Compute diagnostic layers only once.
 export const ModuleRegistry = {
-    _modules: new Map(), _order: [], _dependents: new Map(),
-    register(name, module, deps = []) {
-        if (this._modules.has(name)) { Logger.warn('ModuleRegistry: duplicate registration', name); return; }
-        this._modules.set(name, { module, deps:[...deps], started:false, skipped:false, error:null, ts:0 });
-        this._order.push(name);
+    _entries: new Map(),
+    _layers: [],
+
+    start(name, init, deps = []) {
+        if (APS.destroyed) return;
+        const entry = { started: false, skipped: false, error: null, startedAt: null,
+            deps, dependents: [], depth: 0 };
+        this._entries.set(name, entry);
         for (const dep of deps) {
-            if (!this._dependents.has(dep)) this._dependents.set(dep, []);
-            this._dependents.get(dep).push(name);
-        }
-    },
-    dependentsOf(name){ return this._dependents.get(name)||[]; },
-    _missingDeps(name){ return this._modules.get(name).deps.filter(d=>!this._modules.has(d)); },
-    topoOrder() {
-        const indeg = new Map();
-        for (const [name, entry] of this._modules) {
-            let d = 0; for (const dep of entry.deps) if (this._modules.has(dep)) d++;
-            indeg.set(name, d);
-        }
-        const ready = this._order.filter(n => indeg.get(n) === 0);
-        const out = []; const outSet = new Set(); let head = 0;
-        while (head < ready.length) {
-            const n = ready[head++]; out.push(n); outSet.add(n);
-            for (const m of this.dependentsOf(n)) {
-                indeg.set(m, indeg.get(m) - 1);
-                if (indeg.get(m) === 0) ready.push(m);
-            }
-        }
-        if (out.length !== this._modules.size) {
-            const cycle = this._order.filter(n => !outSet.has(n));
-            Logger.error('ModuleRegistry: dependency cycle detected:', cycle);
-            for (const n of cycle) {
-                const e = this._modules.get(n);
-                e.error = new APSError('dependency cycle',{code:'E_CYCLE',severity:'fatal',recoverable:false});
-                e.skipped = true;
-            }
-            return { order: out, cyclic: cycle };
-        }
-        return { order: out, cyclic: [] };
-    },
-    topoLayers() {
-        const { order, cyclic } = this.topoOrder();
-        const layerOf = new Map(); const layers = [];
-        for (const name of order) {
-            const entry = this._modules.get(name); let lvl = 0;
-            for (const dep of entry.deps) if (layerOf.has(dep)) lvl = Math.max(lvl, layerOf.get(dep) + 1);
-            layerOf.set(name, lvl);
-            if (!layers[lvl]) layers[lvl] = [];
-            layers[lvl].push(name);
-        }
-        return { layers: layers.filter(Boolean), cyclic };
-    },
-    async start(name) {
-        const entry = this._modules.get(name);
-        if (!entry) { Logger.warn('ModuleRegistry: unknown module', name); return false; }
-        if (entry.started) return true;
-        if (entry.skipped) return false;
-        const missing = this._missingDeps(name);
-        if (missing.length) {
-            entry.skipped = true;
-            entry.error = new APSError('missing deps: '+missing.join(','),{code:'E_DEPS'});
-            Logger.error('module skipped (missing deps):', name, missing);
-            this._degrade(); return false;
-        }
-        for (const dep of entry.deps) {
-            const d = this._modules.get(dep);
-            if (!d.started || d.skipped) {
+            const parent = this._entries.get(dep);
+            parent?.dependents.push(name);
+            entry.depth = Math.max(entry.depth, (parent?.depth ?? 0) + 1);
+            if (!parent?.started) {
                 entry.skipped = true;
-                entry.error = new APSError('dependency failed: '+dep,{code:'E_DEP_FAIL'});
-                Logger.error('module skipped (dependency failed):', name, '←', dep);
-                this._degrade(); return false;
+                entry.error = 'Unavailable dependency ' + dep;
             }
         }
-        try {
-            if (typeof entry.module.init === 'function') {
-                const result = entry.module.init();
-                if (result && typeof result.then === 'function') await result;
-            }
-            entry.started = true; entry.ts = Clock.wall();
-            Logger.log('module online:', name);
-            return true;
-        } catch (e) {
-            entry.error = e; Logger.error('module failed:', name, e);
-            RuntimeState.errors++; CircuitBreaker.record();
-            this._degrade(); return false;
+        (this._layers[entry.depth] ??= []).push(name);
+        if (!entry.skipped) {
+            const result = Utils.safe(init, 'start ' + name);
+            entry.started = result.ok;
+            entry.error = result.error?.message ?? null;
+            if (entry.started) entry.startedAt = Clock.wall();
         }
-    },
-
-    _degrade() {
-        if (APS.lifecycle === APS_LIFECYCLE.BOOTING || APS.lifecycle === APS_LIFECYCLE.READY) {
+        if (!entry.started && APS.lifecycle === APS_LIFECYCLE.BOOTING) {
             APS.lifecycle = APS_LIFECYCLE.DEGRADED;
-            ServiceContainer.get('eventBus')?.emit(APS_EVENTS.LIFECYCLE_CHANGED, { to: APS_LIFECYCLE.DEGRADED });
+            ServiceContainer.get('eventBus')?.emit(APS_EVENTS.LIFECYCLE_CHANGED, { to: APS.lifecycle });
         }
-    },
-    async startInLayers() {
-        const { layers, cyclic } = this.topoLayers();
-        let allOk = cyclic.length === 0;
-        for (const layer of layers) {
-            if (APS.destroyed) return false;
-            const results = await Promise.allSettled(layer.map(name => this.start(name)));
-            for (let i = 0; i < results.length; i++) {
-                const r = results[i];
-                if (r.status === 'rejected' || r.value === false) {
-                    allOk = false;
-                    const entry = this._modules.get(layer[i]);
-                    if (entry && !entry.error) {
-                        entry.error = r.status === 'rejected' ? r.reason : new APSError('init returned false',{code:'E_INIT'});
-                        entry.skipped = true;
-                    }
-                }
-            }
-        }
-        return allOk;
-    },
-    disposeAll() {
-        const order = this.topoOrder().order.reverse();
-        const outSet = new Set(order);
-        const rest = this._order.filter(n => !outSet.has(n)).reverse();
-        for (const name of [...order, ...rest]) {
-            const entry = this._modules.get(name);
-            try { if (entry && typeof entry.module.dispose === 'function') entry.module.dispose(); }
-            catch (e) { Logger.trace('ModuleRegistry.disposeAll:'+name, e); }
-        }
-        this._modules.clear(); this._order.length = 0; this._dependents.clear();
     },
 
+    topoLayers() { return { layers: this._layers.map(layer => [...layer]), cyclic: [] }; },
     verifyAll() {
-        const results = {};
-        for (const [name, entry] of this._modules) {
-            if (!entry.started) { results[name] = 'not-started'; continue; }
-            if (typeof entry.module.healthCheck === 'function') {
-                try { results[name] = entry.module.healthCheck() ? 'healthy' : 'unhealthy'; }
-                catch (_) { results[name] = 'error'; }
-            } else { results[name] = 'ok'; }
-        }
-        return results;
+        return Object.fromEntries([...this._entries].map(([key, entry]) =>
+            [key, entry.started ? 'ok' : 'not-started']));
     },
     get status() {
-        const result = {};
-        for (const [name, entry] of this._modules) {
-            result[name] = {
-                started: entry.started, skipped: entry.skipped,
-                deps: entry.deps, dependents: this.dependentsOf(name),
-                error: entry.error ? (entry.error.message || String(entry.error)) : null,
-                startedAt: entry.ts || null
-            };
-        }
-        return result;
+        return Object.fromEntries([...this._entries].map(([key, { depth, deps, dependents, ...entry }]) =>
+            [key, { ...entry, deps: [...deps], dependents: [...dependents] }]));
     },
-    get names(){ return [...this._order]; },
-    get size(){ return this._modules.size; }
+    disposeAll() {
+        this._entries.clear();
+        this._layers.length = 0;
+    }
 };
 
 export const CircuitBreaker = {
     _errors: new RingHistory(CONST.CB_ERROR_RING_SIZE),
-    _openUntil: 0, _resetTimer: null,
+    _beforeOpen: APS_LIFECYCLE.READY, _openUntil: 0, _resetTimer: null,
     _state: 'closed', _halfOpenAttempts: 0,
 
     record() {
@@ -243,6 +118,8 @@ export const CircuitBreaker = {
         RuntimeState.circuitOpen = true;
         this._state = 'open';
         this._openUntil = Clock.wall() + cfg.cooldownMs;
+        this._beforeOpen = APS.lifecycle === APS_LIFECYCLE.DEGRADED
+            ? APS_LIFECYCLE.DEGRADED : APS_LIFECYCLE.READY;
         APS.lifecycle = APS_LIFECYCLE.RECOVERING;
         Logger.error('Circuit breaker OPEN – lifecycle → RECOVERING');
         const sched = ServiceContainer.get('scheduler');
@@ -255,7 +132,8 @@ export const CircuitBreaker = {
             this._errors.clear();
             const s2 = ServiceContainer.get('scheduler');
             if (s2) s2.resume();
-            if (APS.lifecycle === APS_LIFECYCLE.RECOVERING) APS.lifecycle = APS_LIFECYCLE.READY;
+            if (APS.lifecycle === APS_LIFECYCLE.RECOVERING) APS.lifecycle = this._beforeOpen;
+            ServiceContainer.get('recoveryDispatcher')?.flush();
             Logger.log('Circuit breaker → HALF_OPEN');
         }, cfg.cooldownMs);
     },
@@ -288,7 +166,8 @@ export const CircuitBreaker = {
         if (this._resetTimer) { clearTimeout(this._resetTimer); this._resetTimer = null; }
         if (wasOpen && !APS.destroyed) {
             ServiceContainer.get('scheduler')?.resume();
-            if (APS.lifecycle === APS_LIFECYCLE.RECOVERING) APS.lifecycle = APS_LIFECYCLE.READY;
+            ServiceContainer.get('recoveryDispatcher')?.flush();
+            if (APS.lifecycle === APS_LIFECYCLE.RECOVERING) APS.lifecycle = this._beforeOpen;
         }
     }
 };
@@ -420,7 +299,5 @@ export const Utils = {
         return val;
     },
     invalidateVisibility(){ CacheManager.invalidate('docVisible'); },
-    throttle(fn, time){ let last=0; return(...args)=>{ const n=Clock.wall(); if(n-last>=time){last=n;return fn(...args);} }; },
-    debounce(fn, time){ let t; return(...args)=>{ clearTimeout(t); t=setTimeout(()=>fn(...args),time); }; },
     randomId(){ return getConfig().antiDetect.randomIds ? '_aps23_'+Math.random().toString(36).slice(2,10) : '_aps23'; }
 };

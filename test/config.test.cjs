@@ -96,3 +96,16 @@ test('malformed configuration is rejected without throwing or bypassing the sche
     assert.equal(ConfigValidator.validate({}).ok, true);
     assert.equal(ConfigValidator.validate({ recovery: {} }).ok, true);
 });
+
+test('validation reads caller settings once and owns its normalized result', () => {
+    const { ConfigValidator } = loadConfig();
+    let reads = 0;
+    const values = ['example'];
+    const result = ConfigValidator.validate({
+        get filters() { reads++; return { blacklist: values }; }
+    });
+    values.push('unexpected');
+    assert.equal(result.ok, true);
+    assert.equal(reads, 1);
+    assert.deepEqual([...result.value.filters.blacklist], ['example']);
+});

@@ -1,6 +1,6 @@
 {
   "name": "antipause-suite",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "description": "Playback monitoring and recovery for HTML media, distributed as a Chromium extension and a userscript.",
   "license": "GPL-3.0-or-later",
@@ -22,7 +22,8 @@
     "node": ">=22"
   },
   "devDependencies": {
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "fflate": "0.8.4"
   },
   "type": "module"
 }
