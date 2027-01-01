@@ -26,7 +26,7 @@
   },
   "devDependencies": {
     "@types/chrome": "0.3.10",
-    "@types/node": "22.20.8",
+    "@types/node": "26.6.12",
     "esbuild": "0.28.2",
     "fflate": "0.8.4",
     "prettier": "3.10.3",
